@@ -2,5 +2,5 @@
 # Pinned exactly, like requirements.txt. Install with:
 #   pip install -r requirements.txt -r requirements-dev.txt
 -r requirements.txt
-pytest==9.0.3
+pytest==9.2.0
 ruff==0.17.6
