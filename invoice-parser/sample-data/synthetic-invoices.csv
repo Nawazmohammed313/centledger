@@ -1,0 +1,6 @@
+invoice_number,vendor,amount,currency,date,subscription_id
+INV-2026-0041,Acme Supplies Ltd,29.00,USD,2026-01-01,sub_9f2c41aa01
+INV-2026-0042,Acme Supplies Ltd,99.00,USD,2026-01-15,sub_9f2c41aa77
+INV-2026-0043,Globex Corp,299.00,USD,2026-01-20,sub_9f2c41bb02
+INV-2026-0044,Acme Supplies Ltd,,USD,2026-01-22,sub_9f2c41aa01
+INV-2026-0045,Initech LLC,49.50,USD,2026-02-01,sub_9f2c41cc03

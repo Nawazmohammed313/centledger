@@ -1,0 +1,26 @@
+# Test profile: embedded H2, Hibernate creates the schema, Flyway off.
+# @DataJpaTest replaces the datasource with the embedded database.
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        format_sql: false
+  flyway:
+    enabled: false
+  datasource:
+    url: jdbc:h2:mem:centledger-test;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ""
+stripe:
+  secret-key: sk_test_test_only
+  webhook-secret: whsec_test_only
+
+# Demo login off in tests; security tests mint their own tokens.
+app:
+  auth:
+    demo-enabled: false

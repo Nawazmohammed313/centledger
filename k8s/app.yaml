@@ -1,0 +1,105 @@
+# centledger — Kubernetes manifests (ADR-0009). Local cluster only; no cloud deployment.
+# Stateless service (ledger, outbox, idempotency in Postgres; caches in
+# Redis; sessions are stateless JWT), so any replica can serve any request.
+# Apply: kubectl apply -f k8s/configmap.yaml -f k8s/app.yaml -f k8s/hpa.yaml
+# Image: build locally and load into your local cluster; do NOT push to a
+# container registry:
+#   docker build -t centledger:0.1.0 .
+#   kind load docker-image centledger:0.1.0
+# (or `minikube image load centledger:0.1.0` for minikube).
+# Secrets (DB password, Stripe test keys, JWT JWKS URI) live in a Secret
+# named centledger-secrets. See k8s/README.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: centledger-api
+  labels:
+    app: centledger-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: centledger-api
+  template:
+    metadata:
+      labels:
+        app: centledger-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: api
+          image: centledger:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - configMapRef:
+                name: centledger-config
+            - secretRef:
+                name: centledger-secrets
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger-collector.observability:4318/v1/traces
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: centledger-api
+  labels:
+    app: centledger-api
+spec:
+  type: ClusterIP
+  selector:
+    app: centledger-api
+  ports:
+    - port: 80
+      targetPort: http
+      name: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: centledger-api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: centledger-api

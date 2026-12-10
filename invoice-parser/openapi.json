@@ -1,0 +1,437 @@
+{
+  "components": {
+    "schemas": {
+      "CsvRequest": {
+        "properties": {
+          "csv": {
+            "description": "Raw invoice CSV text; one invoice per row.",
+            "examples": [
+              "invoice_number,vendor,amount,date\nINV-2026-0042,Acme Supplies Ltd,99.00,2026-01-15\n"
+            ],
+            "title": "Csv",
+            "type": "string"
+          }
+        },
+        "required": [
+          "csv"
+        ],
+        "title": "CsvRequest",
+        "type": "object"
+      },
+      "LedgerEntryRef": {
+        "properties": {
+          "amount_cents": {
+            "title": "Amount Cents",
+            "type": "integer"
+          },
+          "currency": {
+            "default": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "invoice_number": {
+            "title": "Invoice Number",
+            "type": "string"
+          },
+          "posting_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posting Id"
+          }
+        },
+        "required": [
+          "invoice_number",
+          "amount_cents"
+        ],
+        "title": "LedgerEntryRef",
+        "type": "object"
+      },
+      "MatchRequest": {
+        "properties": {
+          "invoices": {
+            "description": "Parsed invoices to match.",
+            "items": {
+              "$ref": "#/components/schemas/ParsedInvoice"
+            },
+            "title": "Invoices",
+            "type": "array"
+          },
+          "ledger_entries": {
+            "description": "Ledger refs to match against (invoice number + amount + currency).",
+            "items": {
+              "$ref": "#/components/schemas/LedgerEntryRef"
+            },
+            "title": "Ledger Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "invoices"
+        ],
+        "title": "MatchRequest",
+        "type": "object"
+      },
+      "MatchResponse": {
+        "properties": {
+          "exceptions": {
+            "description": "Number of invoices left for human review.",
+            "title": "Exceptions",
+            "type": "integer"
+          },
+          "matched": {
+            "description": "Number of invoices exactly matched.",
+            "title": "Matched",
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/MatchResult"
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results",
+          "matched",
+          "exceptions"
+        ],
+        "title": "MatchResponse",
+        "type": "object"
+      },
+      "MatchResult": {
+        "properties": {
+          "invoice": {
+            "$ref": "#/components/schemas/ParsedInvoice"
+          },
+          "matched": {
+            "title": "Matched",
+            "type": "boolean"
+          },
+          "matched_posting_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched Posting Id"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invoice",
+          "matched"
+        ],
+        "title": "MatchResult",
+        "type": "object"
+      },
+      "ParsedInvoice": {
+        "properties": {
+          "amount_cents": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount Cents"
+          },
+          "currency": {
+            "default": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "exceptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Exceptions",
+            "type": "array"
+          },
+          "invoice_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invoice Date"
+          },
+          "invoice_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invoice Number"
+          },
+          "subscription_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subscription Id"
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vendor"
+          }
+        },
+        "title": "ParsedInvoice",
+        "type": "object"
+      },
+      "TextRequest": {
+        "properties": {
+          "text": {
+            "description": "Raw invoice plain text to parse.",
+            "examples": [
+              "Invoice # INV-2026-0042\nFrom: Acme Supplies Ltd\nDate: 2026-01-15\nTotal: $99.00\n"
+            ],
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "TextRequest",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Parse synthetic invoices and match them against ledger entries. The service holds no customer data and stores nothing: it parses what it is sent and returns the result. Matching is exact only \u2014 invoice number + amount in cents + currency must all agree; anything else is an exception for human review, never an auto-posted match. Interactive docs: /docs (Swagger UI); machine-readable spec: /openapi.json (a committed copy lives in openapi.json next to this service's README).",
+    "license": {
+      "name": "Proprietary \u2014 Copyright (c) 2026 Mohammed Nawaz. All Rights Reserved."
+    },
+    "title": "centledger invoice-parser",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Health Health Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Always 200 while the process answers."
+          }
+        },
+        "summary": "Liveness \u2014 process is up",
+        "tags": [
+          "Operations"
+        ]
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "ready_health_ready_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Ready Health Ready Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "200 with ready=true; the parser has no dependencies to check."
+          }
+        },
+        "summary": "Readiness \u2014 serving traffic",
+        "tags": [
+          "Operations"
+        ]
+      }
+    },
+    "/match": {
+      "post": {
+        "description": "Exact match only: invoice number AND amount (cents) AND currency must all agree. A near-match is never auto-posted \u2014 it is returned as an exception with a reason (e.g. currency_mismatch) for human review.",
+        "operationId": "match_endpoint_match_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation failed (e.g. missing invoices list)."
+          }
+        },
+        "summary": "Match parsed invoices against ledger refs",
+        "tags": [
+          "Matching"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "description": "Prometheus text exposition for the request counters.",
+        "operationId": "metrics_metrics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "text/plain metrics: centledger_parser_requests_total by endpoint and outcome."
+          }
+        },
+        "summary": "Prometheus text exposition",
+        "tags": [
+          "Operations"
+        ]
+      }
+    },
+    "/parse/csv": {
+      "post": {
+        "description": "One ParsedInvoice per CSV row; a row that cannot be parsed with confidence comes back with its fields in `exceptions` instead of failing the batch.",
+        "operationId": "parse_csv_endpoint_parse_csv_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CsvRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ParsedInvoice"
+                  },
+                  "title": "Response Parse Csv Endpoint Parse Csv Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "description": "Input exceeds the 1,000,000-character parser limit."
+          },
+          "422": {
+            "description": "Validation failed (e.g. missing csv field)."
+          }
+        },
+        "summary": "Parse invoice CSV (one result per row)",
+        "tags": [
+          "Parsing"
+        ]
+      }
+    },
+    "/parse/text": {
+      "post": {
+        "description": "Extract invoice number, vendor, amount (cents), currency, date and subscription id from free text. Anything the parser cannot determine with confidence is returned in `exceptions` for human review \u2014 never a guessed value.",
+        "operationId": "parse_text_endpoint_parse_text_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParsedInvoice"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "description": "Input exceeds the 1,000,000-character parser limit."
+          },
+          "422": {
+            "description": "Validation failed (e.g. missing text field)."
+          }
+        },
+        "summary": "Parse invoice plain text",
+        "tags": [
+          "Parsing"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "Parse invoice text / CSV into structured fields.",
+      "name": "Parsing"
+    },
+    {
+      "description": "Match parsed invoices against ledger refs.",
+      "name": "Matching"
+    },
+    {
+      "description": "Health, readiness and Prometheus metrics.",
+      "name": "Operations"
+    }
+  ]
+}

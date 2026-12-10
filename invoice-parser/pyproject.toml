@@ -1,0 +1,22 @@
+# Tool configuration only — this file does not install anything.
+# Runtime dependencies are installed from requirements.txt (pinned);
+# dev dependencies (pytest, ruff) from requirements-dev.txt.
+# Keeping the pins in exactly one place avoids two sources of truth.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+# Lint + format rules enforced in CI (.github/workflows/ci.yml).
+# Default rules plus: pyupgrade, bugbear, comprehensions, modern
+# regex/typing idioms (FURB), and pie-style simplifications (PIE).
+# The one PIE rule that needs a human eye (PIE810, endswith tuple)
+# was applied by hand in app/parser.py, not blindly auto-fixed.
+line-length = 100
+target-version = "py312"
+lint.select = ["E", "F", "W", "UP", "B", "C4", "FURB", "PIE"]
+lint.ignore = ["E501"]
+
+[tool.ruff.format]
+# line-length is inherited from [tool.ruff] above; this section takes
+# no line-length of its own (Ruff >= 0.5 rejects it here).

@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Blocks merges that introduce a dependency with a known vulnerability.
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+
+  # The committed OpenAPI spec (docs/openapi.yaml) is hand-maintained,
+  # so CI checks two things: it is a valid OpenAPI 3 document, and it
+  # still matches the code — scripts/check-openapi.py compares the
+  # (method, path) set in the spec against the @RestController classes.
+  openapi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate OpenAPI spec and check it matches the code
+        run: |
+          pip install pyyaml openapi-spec-validator
+          python -m openapi_spec_validator docs/openapi.yaml
+          python3 scripts/check-openapi.py --spec docs/openapi.yaml \
+            --java-roots src/main/java
+
+  java:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: centledger_test
+          POSTGRES_USER: centledger
+          POSTGRES_PASSWORD: test-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U centledger -d centledger_test"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      # `verify` (not just `test`) so the verify-bound gates in pom.xml
+      # run here too: Spotless format check + JaCoCo coverage report.
+      - name: Build and test
+        run: ./mvnw -B verify
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/centledger_test
+          SPRING_DATASOURCE_USERNAME: centledger
+          SPRING_DATASOURCE_PASSWORD: test-only
+          STRIPE_TEST_SECRET_KEY: sk_test_ci_placeholder
+          STRIPE_WEBHOOK_SECRET: whsec_ci_placeholder
+
+      - name: Upload coverage report (JaCoCo)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+          if-no-files-found: warn
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test invoice parser
+        run: |
+          cd invoice-parser
+          pip install -r requirements-dev.txt
+          python -m pytest -q
+      - name: Lint and format check (Ruff)
+        run: |
+          cd invoice-parser
+          ruff check app tests scripts
+          ruff format --check app tests scripts
+      # The parser's OpenAPI spec is generated from the code, so the
+      # committed copy (openapi.json) must be regenerated after any
+      # endpoint change — regenerate here and fail on any diff.
+      - name: Check committed parser OpenAPI spec is current
+        run: |
+          cd invoice-parser
+          pip install -r requirements.txt openapi-spec-validator
+          python scripts/generate-parser-openapi.py
+          python -m openapi_spec_validator openapi.json
+          git diff --exit-code openapi.json
+      - name: Vulnerability scan (pip-audit)
+        run: |
+          cd invoice-parser
+          pip install pip-audit
+          pip-audit -r requirements.txt
+
+  frontend:
+    name: Frontend (Next.js 14)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install, lint, format check, typecheck, test, build
+        run: |
+          cd frontend
+          npm ci
+          npm run lint
+          npm run format:check
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Vulnerability scan (npm audit)
+        run: |
+          cd frontend
+          npm audit --audit-level=high
+
+  # Static analysis (SonarCloud) + quality gate - see docs/SONAR.md.
+  # Runs the build + tests + JaCoCo coverage first (the scan needs the
+  # JaCoCo XML reports), then one repo-wide scan (Java + TypeScript + Python) from
+  # sonar-project.properties. The scan waits for the quality gate
+  # (sonar.qualitygate.wait=true) and fails this job when the gate is
+  # red, so a PR cannot merge with new bugs, new vulnerabilities, new
+  # code smells above the default threshold, or uncovered new code.
+  # One-time setup (2 min): create the SonarCloud project with key
+  # Nawazmohammed313_centledger in organization nawazmohammed313, then add its token
+  # as the SONAR_TOKEN repo secret. Until then this job is skipped
+  # gracefully (job-level `if:` on SONAR_TOKEN) - it does not fail
+  # the build or the PR. Once the token is set, the gate fails
+  # this job when red.
+  sonar:
+    name: SonarCloud analysis + quality gate
+    # Skip gracefully until SONAR_TOKEN is set and the first scan
+    # passes green; once set, the gate fails this job when red.
+    if: ${{ secrets.SONAR_TOKEN != '' }}
+    needs: [java]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: centledger_test
+          POSTGRES_USER: centledger
+          POSTGRES_PASSWORD: centledger-test-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U centledger -d centledger_test"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: SonarCloud token is configured
+        run: echo "SONAR_TOKEN is set; SonarCloud scan will run and the quality gate will fail this job if red."
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+          cache: maven
+      - name: Build, test, coverage (JaCoCo XML for Sonar)
+        run: ./mvnw -B verify
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/centledger_test
+          SPRING_DATASOURCE_USERNAME: centledger
+          SPRING_DATASOURCE_PASSWORD: centledger-test-only
+          STRIPE_TEST_SECRET_KEY: sk_test_ci_placeholder
+          STRIPE_WEBHOOK_SECRET: whsec_ci_placeholder
+      - name: SonarCloud scan (fails the job when the quality gate is red)
+        uses: SonarSource/sonarcloud-github-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true

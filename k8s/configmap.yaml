@@ -1,0 +1,18 @@
+# centledger — non-secret configuration (ADR-0009).
+# Secrets (SPRING_DATASOURCE_PASSWORD, STRIPE_TEST_SECRET_KEY,
+# STRIPE_WEBHOOK_SECRET, JWT_JWK_SET_URI) go in the centledger-secrets
+# Secret, never here and never in git. Stripe test mode only.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: centledger-config
+data:
+  SPRING_DATASOURCE_URL: "jdbc:postgresql://centledger-postgres:5432/centledger"
+  SPRING_DATASOURCE_USERNAME: "centledger"
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: "centledger-kafka:9092"
+  SPRING_DATA_REDIS_HOST: "centledger-redis"
+  CENTLEDGER_OUTBOX_POLL_MS: "1000"
+  MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "0.1"
+  # API -> invoice-parser client (ADR-0008). The API degrades to 503
+  # when the parser is down; it never blocks billing on the parser.
+  CENTLEDGER_PARSER_BASE_URL: "http://invoice-parser:8000"

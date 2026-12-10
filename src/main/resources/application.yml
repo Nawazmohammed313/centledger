@@ -1,0 +1,201 @@
+# centledger — defaults are local-dev only. Production values come from env.
+server:
+  port: 8080
+  shutdown: graceful
+  tomcat:
+    threads:
+      max: 100
+      min-spare: 10
+    max-connections: 1000
+    connection-timeout: 5s
+
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+  application:
+    name: centledger
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/centledger}
+    username: ${SPRING_DATASOURCE_USERNAME:centledger}
+    password: ${SPRING_DATASOURCE_PASSWORD:centledger-dev-only}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 5000
+      max-lifetime: 1800000
+      leak-detection-threshold: 30000
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: 6379
+      timeout: 2s
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      enable-idempotence: true
+      delivery-timeout-ms: 120000
+      request-timeout-ms: 30000
+      max-block-ms: 10000
+      retries: 3
+    consumer:
+      group-id: centledger-consumers
+      auto-offset-reset: earliest
+      max-poll-records: 50
+      max-poll-interval-ms: 300000
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # JwtDecoder is defined by security/SecurityConfig.java: it
+          # uses app.auth.jwk-set-uri (demo key when empty), validates
+          # issuer + audience + expiry, and applies the logout
+          # denylist. Local dev without an IdP: leave APP_AUTH_JWK_SET_URI
+          # empty (demo issuer) or set it to the IdP's JWKS. Do not
+          # disable security in any shared environment.
+          jwk-set-uri: ${APP_AUTH_JWK_SET_URI:}
+
+centledger:
+  parser:
+    # API -> invoice-parser client (ADR-0008). In Compose the parser
+    # is http://invoice-parser:8000. Read timeout is 5 s because
+    # parsing is CPU-bound; connect is 1 s. Billing never waits on
+    # the parser — parse/match degrade to 503 when it is down.
+    base-url: ${CENTLEDGER_PARSER_BASE_URL:http://localhost:8000}
+    connect-timeout-ms: 1000
+    read-timeout-ms: 5000
+    max-retries: 2
+    breaker:
+      failure-threshold: 5
+      open-seconds: 30
+
+stripe:
+  secret-key: ${STRIPE_TEST_SECRET_KEY:}
+  webhook-secret: ${STRIPE_WEBHOOK_SECRET:}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, metrics, prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+  tracing:
+    sampling:
+      probability: 1.0
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+
+logging:
+  level:
+    com.centledger: INFO
+    org.springframework.kafka: WARN
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      kafka-publish:
+        failure-rate-threshold: 50
+        minimum-number-of-calls: 5
+        sliding-window-size: 10
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+      kafka-dlq:
+        failure-rate-threshold: 50
+        minimum-number-of-calls: 5
+        sliding-window-size: 10
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+  retry:
+    instances:
+      kafka-publish:
+        max-attempts: 3
+        wait-duration: 200ms
+        exponential-backoff-multiplier: 2.0
+        randomized-wait-factor: 0.5
+      kafka-dlq:
+        max-attempts: 3
+        wait-duration: 200ms
+        exponential-backoff-multiplier: 2.0
+        randomized-wait-factor: 0.5
+
+centledger:
+  outbox:
+    poll-ms: 1000
+    batch-size: 100
+
+# OpenAPI / Swagger UI (springdoc-openapi). Swagger UI: /swagger-ui.html;
+# spec: /v3/api-docs (JSON), /v3/api-docs.yaml (YAML). The docs paths are
+# public by design (see SecurityConfig) — they describe the API, no data —
+# while every /api/v1/** operation (except the Stripe webhook, which is
+# HMAC-authenticated) still needs a Bearer JWT. The committed copy of the
+# spec is docs/openapi.yaml (checked by scripts/check-openapi.py).
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: method
+    tags-sorter: alpha
+    doc-expansion: none
+    display-request-duration: true
+  show-actuator: false
+
+# Authentication / authorisation (see security/ package, SECURITY.md).
+# Demo issuer is local-only: ephemeral RSA key, demo users below with
+# passwords from the environment. A real IdP replaces it by setting
+# APP_AUTH_JWK_SET_URI (+ issuer/audience) and APP_AUTH_DEMO_ENABLED=false.
+# Demo tenants are the seeded tenants from scripts/seed.sql:
+# acme-demo 11111111-1111-1111-1111-111111111111,
+# globex-demo 22222222-2222-2222-2222-222222222222.
+app:
+  auth:
+    issuer: ${APP_AUTH_ISSUER:https://demo.centledger.local}
+    audience: ${APP_AUTH_AUDIENCE:centledger-api}
+    demo-enabled: ${APP_AUTH_DEMO_ENABLED:true}
+    hsts-enabled: ${APP_AUTH_HSTS_ENABLED:false}
+    jwk-set-uri: ${APP_AUTH_JWK_SET_URI:}
+    cors-allowed-origins:
+      - http://localhost:3000
+      - http://localhost:3001
+      - http://localhost:3002
+    oidc:
+      issuer: ${APP_AUTH_OIDC_ISSUER:}
+      client-id: ${APP_AUTH_OIDC_CLIENT_ID:}
+      scopes: openid, profile
+    demo-users:
+      - username: demo-owner
+        tenant-id: 11111111-1111-1111-1111-111111111111
+        roles: [OWNER]
+        password-env: DEMO_PASSWORD_DEMO_OWNER
+      - username: demo-admin
+        tenant-id: 11111111-1111-1111-1111-111111111111
+        roles: [ADMIN]
+        password-env: DEMO_PASSWORD_DEMO_ADMIN
+      - username: demo-member
+        tenant-id: 22222222-2222-2222-2222-222222222222
+        roles: [MEMBER]
+        password-env: DEMO_PASSWORD_DEMO_MEMBER
+      - username: demo-reader
+        tenant-id: 11111111-1111-1111-1111-111111111111
+        roles: [READ_ONLY]
+        password-env: DEMO_PASSWORD_DEMO_READER

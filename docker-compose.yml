@@ -1,0 +1,205 @@
+# centledger — local dev stack. Synthetic data only. Stripe test mode only.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-centledger}
+      POSTGRES_USER: ${POSTGRES_USER:-centledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-centledger-dev-only}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U centledger -d centledger"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.7.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      CLUSTER_ID: centledger-dev-cluster-01
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/centledger
+      SPRING_DATASOURCE_USERNAME: centledger
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-centledger-dev-only}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+      STRIPE_TEST_SECRET_KEY: ${STRIPE_TEST_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI: ${JWT_JWK_SET_URI:-}
+      # Demo issuer (local demo only): passwords for the seeded demo users.
+      # Override via .env. Change before any shared use; set
+      # APP_AUTH_DEMO_ENABLED=false and wire a real IdP instead.
+      DEMO_PASSWORD_DEMO_OWNER: ${DEMO_PASSWORD_DEMO_OWNER:-Demo-Owner-2026!}
+      DEMO_PASSWORD_DEMO_ADMIN: ${DEMO_PASSWORD_DEMO_ADMIN:-Demo-Admin-2026!}
+      DEMO_PASSWORD_DEMO_MEMBER: ${DEMO_PASSWORD_DEMO_MEMBER:-Demo-Member-2026!}
+      DEMO_PASSWORD_DEMO_READER: ${DEMO_PASSWORD_DEMO_READER:-Demo-Reader-2026!}
+      APP_AUTH_DEMO_ENABLED: ${APP_AUTH_DEMO_ENABLED:-true}
+      APP_AUTH_JWK_SET_URI: ${APP_AUTH_JWK_SET_URI:-}
+      # API -> invoice-parser client (ADR-0008). The API does not
+      # depend on the parser being healthy (degradation by design):
+      # depends_on below intentionally omits invoice-parser.
+      CENTLEDGER_PARSER_BASE_URL: http://invoice-parser:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  invoice-parser:
+    build: ./invoice-parser
+    environment:
+      # Port the parser listens on (Dockerfile default 8000).
+      # The parser is stateless and takes no secrets: it parses what it
+      # is sent and returns the result. It never calls the Java API —
+      # the API calls it — so no LEDGER_API_URL is needed here.
+      PORT: ${PARSER_PORT:-8000}
+    ports:
+      - "${PARSER_PORT:-8000}:${PARSER_PORT:-8000}"
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      # python:3.12-slim has no curl/wget; use the interpreter itself.
+      test: ["CMD", "python", "-c",
+        "import os, urllib.request; urllib.request.urlopen('http://localhost:' + os.environ.get('PORT', '8000') + '/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+    depends_on:
+      api:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-centledger-dev-only}
+    volumes:
+      - ./monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/centledger.json:ro
+      - ./monitoring/grafana-scalability-dashboard.json:/var/lib/grafana/dashboards/centledger-scalability.json:ro
+    depends_on:
+      - prometheus
+
+  # Next.js dashboard (frontend/). Opt-in: docker compose --profile ui up -d dashboard
+  dashboard:
+    profiles: ["ui"]
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: centledger-dashboard
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://api:8080
+      NEXT_PUBLIC_PARSER_BASE_URL: http://invoice-parser:8000
+    ports:
+      - "3001:3000"
+    depends_on:
+      - api
+      - invoice-parser
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.55
+    container_name: centledger-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+    restart: unless-stopped
+
+  # SonarQube (local static analysis). Opt-in: docker compose --profile sonar up -d sonarqube
+  # Dashboard: http://localhost:${SONAR_PORT:-9000} (first login admin / admin — change it
+  # immediately, then create a user token and put it in .env as SONAR_TOKEN; never commit it).
+  # Evaluation-only: embedded H2 database, data in the sonarqube-* volumes below.
+  # CI uses SonarCloud instead. See docs/SONAR.md.
+  sonarqube:
+    profiles: ["sonar"]
+    image: sonarqube:10.6-community
+    container_name: centledger-sonarqube
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    ports:
+      - "${SONAR_PORT:-9000}:9000"
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-logs:/opt/sonarqube/logs
+      - sonarqube-extensions:/opt/sonarqube/extensions
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9000/api/system/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  kafkadata:
+  sonarqube-data:
+  sonarqube-logs:
+  sonarqube-extensions:

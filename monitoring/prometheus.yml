@@ -1,0 +1,21 @@
+# Prometheus scrape config for centledger (local dev).
+global:
+  scrape_interval: 15s
+rule_files:
+  - "alert-rules.yml"
+
+scrape_configs:
+  - job_name: centledger-api
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["api:8080"]
+  # Invoice parser (ADR-0008): own scrape job, so a parser outage is
+  # visible as a parser outage. /metrics is the parser's hand-rolled
+  # Prometheus exposition (no extra dependency).
+  - job_name: centledger-parser
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["invoice-parser:8000"]
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

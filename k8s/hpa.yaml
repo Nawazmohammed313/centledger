@@ -1,0 +1,32 @@
+# centledger — HorizontalPodAutoscaler (ADR-0009).
+# Scales on CPU and memory. The outbox-lag gauge (centledger.outbox.unpublished)
+# is the better scale signal for the relay, but HPA custom metrics need a
+# Prometheus adapter — a documented next step in docs/scalability.md,
+# not faked here.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: centledger-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: centledger-api
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300

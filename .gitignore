@@ -1,0 +1,49 @@
+# Build
+target/
+*.class
+*.jar
+*.war
+
+# Env / secrets — never commit Stripe keys
+# Every .env variant is ignored except the templates.
+.env
+.env.*
+*.env
+!.env.example
+!.env.local.example
+!frontend/.env.example
+!frontend/.env.local.example
+!invoice-parser/.env.example
+*.pem
+*.key
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.DS_Store
+
+# Python (invoice-parser)
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Node (if a client is added later)
+node_modules/
+.next/
+
+# Logs / local data
+*.log
+pgdata/
+
+# Node / Next.js (frontend/)
+node_modules/
+.next/
+frontend/.env.local
+frontend/.env*.local
+
+# SonarQube scanner working files (local `sonar:sonar` / sonar-scanner runs)
+.scannerwork/
+.sonar/

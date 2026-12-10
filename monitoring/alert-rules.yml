@@ -1,0 +1,98 @@
+# centledger — Prometheus alert rules (local dev).
+#
+# This file exists because prometheus.yml references it (rule_files)
+# — previously the file did not exist, so Prometheus could not load
+# its rules. Both alerts are for the invoice-parser (ADR-0008): a
+# parser outage must be visible as a parser outage, and parser
+# errors (validation / oversize / unexpected) must surface even when
+# the process is up.
+groups:
+  - name: centledger-parser
+    rules:
+      - alert: CentledgerParserDown
+        expr: up{job="centledger-parser"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "centledger invoice-parser is down"
+          description: >-
+            The invoice-parser service has not responded to scrapes
+            for 1 minute. Billing is unaffected (parse/match degrade
+            to 503); check the parser container and its logs.
+      - alert: CentledgerParserErrors
+        expr: increase(centledger_parser_requests_total{outcome="error"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "centledger invoice-parser is returning errors"
+          description: >-
+            The parser recorded error outcomes in the last 5 minutes
+            (oversize input, validation, or an unexpected failure).
+            Check /metrics on the parser and the API's parse logs.
+
+  - name: centledger-reliability
+    rules:
+      - alert: CentledgerApiDown
+        expr: up{job="centledger-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CentLedger API is down"
+          description: "The API has not responded to Prometheus scrapes for 1 minute."
+          runbook: "docs/runbooks/incident.md"
+
+      - alert: CentledgerOutboxLagHigh
+        expr: centledger_outbox_unpublished > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox backlog above 100 rows"
+          description: "More than 100 outbox rows are unpublished for 5 minutes. The relay is behind or stuck; events are safe in Postgres but not reaching consumers."
+          runbook: "docs/runbooks/dlq-replay.md"
+
+      - alert: CentledgerOutboxOldestHigh
+        expr: centledger_outbox_oldest_unpublished_age_seconds > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest unpublished outbox row is over 5 minutes old"
+          description: "The relay has not published the oldest outbox row within 5 minutes. Check Kafka health and the relay logs."
+          runbook: "docs/runbooks/dlq-replay.md"
+
+      - alert: CentledgerErrorRateHigh
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="centledger-api",status=~"5.."}[5m]))
+          / sum(rate(http_server_requests_seconds_count{job="centledger-api"}[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP 5xx error rate above 1%"
+          description: "More than 1% of requests failed with 5xx over 5 minutes."
+          runbook: "docs/runbooks/incident.md"
+
+      - alert: CentledgerP99High
+        expr: |
+          histogram_quantile(0.99, rate(http_server_requests_seconds_bucket{job="centledger-api"}[5m])) > 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP p99 latency above the 300 ms target"
+          description: "p99 latency has exceeded the 300 ms design target for 10 minutes. Targets only — see docs/load-test-notes.md."
+          runbook: "docs/scalability.md"
+
+      - alert: CentledgerWebhookFailures
+        expr: increase(centledger_webhooks_received_total{outcome="FAILED"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stripe webhooks are failing"
+          description: "At least one webhook failed in the last 15 minutes. Check webhook_events for status FAILED; never re-charge a customer to fix a webhook."
+          runbook: "docs/runbooks/dlq-replay.md"

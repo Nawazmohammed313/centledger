@@ -1,0 +1,13 @@
+# Dependabot — weekly dependency updates (security + version).
+# See SECURITY.md: dependency review runs on every PR, pip-audit runs
+# in CI, and Dependabot keeps the pinned versions moving.
+version: 2
+updates:
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /invoice-parser
+    schedule:
+      interval: weekly

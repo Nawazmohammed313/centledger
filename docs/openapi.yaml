@@ -1,0 +1,987 @@
+# centledger — OpenAPI 3.0 contract (hand-maintained, reviewed copy).
+#
+# Source of truth for the running service is the generated spec:
+#   GET /v3/api-docs        (springdoc, see OpenApiConfig)
+#   GET /swagger-ui.html    (interactive UI)
+# This file is the reviewed contract. It was written from the controllers
+# in src/main/java/com/centledger/web/ (verified 2026-12-10) — if an
+# endpoint changes, update this file in the same commit.
+#
+# Auth: every /api/v1/** endpoint except the Stripe webhook requires a
+# JWT Bearer token (OAuth2 resource server) whose `roles` claim carries
+# TENANT_ADMIN, BILLING_OPS or READ_ONLY. Writes require TENANT_ADMIN
+# or BILLING_OPS. The tenant always comes from the JWT's tenant_id
+# claim; a caller can only see their own tenant's rows (application
+# scoping + Postgres RLS, ADR-0001).
+#
+# Error model (GlobalExceptionHandler): every failure is
+# {"error": "<code>", "detail": "<message>"}. 400 = caller error
+# (validation, unbalanced posting, bad Stripe signature on the webhook),
+# 404 = not found in this tenant, 409 = idempotency/state conflict,
+# 500 = unexpected, with no internal detail leaked.
+openapi: 3.0.3
+info:
+  title: centledger API
+  version: 0.1.0
+  description: >-
+    Multi-tenant SaaS billing ledger: subscriptions, proration, dunning,
+    usage metering, double-entry hash-chained ledger, and Stripe webhooks
+    (test mode). Money is integer cents; a webhook is processed at most once.
+  license:
+    name: Proprietary — Copyright (c) 2026 Mohammed Nawaz. All Rights Reserved.
+servers:
+  - url: http://localhost:8080
+    description: Local dev (docker compose up --build)
+tags:
+  - name: Subscriptions
+    description: Plans, trials, plan changes (prorated), cancellation.
+  - name: Ledger
+    description: Balanced double-entry postings, balances, hash-chain verification.
+  - name: Usage & Billing
+    description: Usage metering, invoices, dunning history, drift detection.
+  - name: Webhooks
+    description: Stripe webhook intake (public; signature-verified).
+  - name: Invoice Parser
+    description: Python/FastAPI service on port 8000 (separate spec below).
+  - name: Auth (demo)
+    description: Demo identity provider — login, MFA, sessions, invitations.
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/subscriptions:
+    get:
+      tags: [Subscriptions]
+      summary: List subscriptions for the caller's tenant
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum rows returned (1-100).
+          schema: { type: integer, default: 100, minimum: 1, maximum: 100 }
+      responses:
+        "200":
+          description: Subscriptions, in no guaranteed order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Subscription" }
+    post:
+      tags: [Subscriptions]
+      summary: Create a subscription for a plan code
+      description: Requires TENANT_ADMIN or BILLING_OPS.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [planCode]
+              properties:
+                planCode: { type: string, example: "PRO" }
+      responses:
+        "201":
+          description: Created subscription.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "400":
+          description: Unknown plan code or validation failure.
+  /api/v1/subscriptions/page:
+    get:
+      tags: [Subscriptions]
+      summary: List subscriptions, cursor-paginated
+      description: >-
+        The scalable read path for large tenants: an opaque cursor (pass
+        back nextCursor verbatim) instead of an offset, so concurrent
+        inserts can neither skip nor double-deliver a row. A malformed
+        cursor is a 400.
+      parameters:
+        - name: limit
+          in: query
+          description: Page size (capped at 100).
+          schema: { type: integer, default: 50, minimum: 1 }
+        - name: cursor
+          in: query
+          description: Opaque cursor from a previous page's nextCursor; omit for the first page.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Page of subscriptions with nextCursor.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionPage" }
+        "400":
+          description: Malformed cursor.
+  /api/v1/subscriptions/{id}:
+    get:
+      tags: [Subscriptions]
+      summary: Get one subscription (tenant-scoped; 404 if it belongs to another tenant)
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      responses:
+        "200":
+          description: The subscription.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "404":
+          description: Not found in this tenant.
+  /api/v1/subscriptions/{id}/change-plan:
+    post:
+      tags: [Subscriptions]
+      summary: Change plan, returning the proration
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. The proration credits the
+        unused part of the old plan and charges the new plan for the
+        remainder of the period (ProrationService).
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newPlanCode]
+              properties:
+                newPlanCode: { type: string, example: "SCALE" }
+      responses:
+        "200":
+          description: Proration for the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Proration" }
+        "400":
+          description: Change at period end, or invalid plan.
+  /api/v1/subscriptions/{id}/cancel:
+    post:
+      tags: [Subscriptions]
+      summary: Cancel a subscription
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. immediately=false cancels
+        at period end; immediately=true cancels now.
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                immediately: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Cancelled subscription.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+  /api/v1/subscriptions/{id}/dunning:
+    get:
+      tags: [Usage & Billing]
+      summary: Dunning attempts for a subscription, in attempt order
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      responses:
+        "200":
+          description: Dunning attempts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/DunningAttempt" }
+  /api/v1/ledger/postings:
+    post:
+      tags: [Ledger]
+      summary: Post a balanced two-leg entry
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. The posting is rejected
+        before any write if the legs do not balance; a replayed
+        idempotencyKey returns the original posting id instead of
+        double-posting.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [debitAccountId, creditAccountId, amountCents]
+              properties:
+                debitAccountId: { type: string, format: uuid }
+                creditAccountId: { type: string, format: uuid }
+                amountCents: { type: integer, format: int64, minimum: 1 }
+                memo: { type: string }
+                idempotencyKey: { type: string }
+      responses:
+        "201":
+          description: Posted; returns the posting id.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  postingId: { type: string, format: uuid }
+        "400":
+          description: Unbalanced posting or validation failure.
+        "409":
+          description: Idempotency/state conflict.
+  /api/v1/ledger/accounts/{accountId}/balance:
+    get:
+      tags: [Ledger]
+      summary: Balance of one ledger account, in cents
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Balance in cents (debits minus credits).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  balanceCents: { type: integer, format: int64 }
+  /api/v1/ledger/entries:
+    get:
+      tags: [Ledger]
+      summary: Ledger entries for the tenant, oldest first
+      parameters:
+        - name: accountId
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+          description: If given, only entries for that account.
+        - name: limit
+          in: query
+          description: Maximum rows returned (1-100).
+          schema: { type: integer, default: 100, minimum: 1, maximum: 100 }
+      responses:
+        "200":
+          description: Ledger entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/LedgerEntry" }
+  /api/v1/ledger/entries/page:
+    get:
+      tags: [Ledger]
+      summary: Ledger entries, cursor-paginated
+      description: >-
+        The scalable audit-trail read path: an opaque cursor (pass back
+        nextCursor verbatim) instead of an offset. A malformed cursor is
+        a 400.
+      parameters:
+        - name: limit
+          in: query
+          description: Page size (capped at 100).
+          schema: { type: integer, default: 50, minimum: 1 }
+        - name: cursor
+          in: query
+          description: Opaque cursor from a previous page's nextCursor; omit for the first page.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Page of ledger entries with nextCursor.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LedgerEntryPage" }
+        "400":
+          description: Malformed cursor.
+  /api/v1/ledger/verify-chain:
+    get:
+      tags: [Ledger]
+      summary: Verify the hash chain over the tenant's entries
+      responses:
+        "200":
+          description: valid=true means no entry was tampered with.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+  /api/v1/usage:
+    post:
+      tags: [Usage & Billing]
+      summary: Record metered usage for a subscription
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. A replayed idempotencyKey
+        is stored=false and does not double-count; the response still
+        reports the current total.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subscriptionId, metric, quantity, idempotencyKey]
+              properties:
+                subscriptionId: { type: string, format: uuid }
+                metric: { type: string, example: "api_calls" }
+                quantity: { type: integer, format: int64, minimum: 0 }
+                idempotencyKey: { type: string }
+      responses:
+        "201":
+          description: Recorded (or replayed) usage with the new total.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  stored: { type: boolean }
+                  total: { type: integer, format: int64 }
+  /api/v1/usage/{subscriptionId}/{metric}/total:
+    get:
+      tags: [Usage & Billing]
+      summary: Total recorded quantity for a subscription + metric
+      parameters:
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: metric
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Total quantity.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer, format: int64 }
+  /api/v1/invoices:
+    get:
+      tags: [Usage & Billing]
+      summary: Invoices for the caller's tenant
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum rows returned (1-100).
+          schema: { type: integer, default: 100, minimum: 1, maximum: 100 }
+      responses:
+        "200":
+          description: Invoices.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Invoice" }
+  /api/v1/billing/drift:
+    post:
+      tags: [Usage & Billing]
+      summary: Compare local subscription states with a Stripe snapshot
+      description: >-
+        The Stripe snapshot is supplied by the caller (the reconciler
+        job); in production it is fetched from Stripe's API. An empty
+        snapshot means "no Stripe data supplied", not "no drift".
+        Keys are Stripe subscription ids; values are Stripe statuses.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: { type: string }
+            example: { "9f1c…": "active" }
+      responses:
+        "200":
+          description: Drift findings (empty list = no drift found).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Drift" }
+  /api/v1/invoices/parser/parse/text:
+    post:
+      tags: [Invoice Parser]
+      summary: Parse invoice text server-side (via the invoice-parser service)
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. Never changes billing
+        state and never auto-posts a match. When the parser is down the
+        endpoint returns 503 (ParserUnavailableException).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, description: "Raw invoice text." }
+      responses:
+        "200":
+          description: Parsed invoice (uncertain fields in exceptions[], never guessed).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ParsedInvoice" }
+        "503":
+          description: Invoice-parser service unavailable.
+  /api/v1/invoices/parser/parse/csv:
+    post:
+      tags: [Invoice Parser]
+      summary: Parse invoice CSV server-side (one result per row)
+      description: Requires TENANT_ADMIN or BILLING_OPS. 503 when the parser is down.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csv]
+              properties:
+                csv: { type: string, description: "Raw invoice CSV text." }
+      responses:
+        "200":
+          description: One parsed invoice per CSV row.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ParsedInvoice" }
+        "503":
+          description: Invoice-parser service unavailable.
+  /api/v1/invoices/parser/match:
+    post:
+      tags: [Invoice Parser]
+      summary: Match parsed invoices against this tenant's ledger refs
+      description: >-
+        Requires TENANT_ADMIN or BILLING_OPS. Refs are built only from
+        the JWT tenant's own invoices, so one tenant's invoices can
+        never be matched against another's. Returns exact matches and
+        exceptions for human review; nothing is auto-posted. 503 when
+        the parser is down.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoices]
+              properties:
+                invoices:
+                  type: array
+                  minItems: 1
+                  items: { $ref: "#/components/schemas/ParsedInvoice" }
+      responses:
+        "200":
+          description: Match results with matched/exception counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items: { $ref: "#/components/schemas/MatchResult" }
+                  matched: { type: integer }
+                  exceptions: { type: integer }
+        "503":
+          description: Invoice-parser service unavailable.
+  /api/v1/webhooks/stripe:
+    post:
+      tags: [Webhooks]
+      summary: Stripe webhook intake (test mode only)
+      description: >-
+        Public by necessity — its authentication is the Stripe signature,
+        verified before anything is parsed or stored. Always returns 200
+        for a verified event, including duplicates (Stripe retries any
+        non-2xx response, and a retry must never double-process).
+        A failed signature returns 400. No security requirement on this
+        operation: do not send a JWT.
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: { type: string }
+          description: Stripe signature header (t=...,v1=...).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Stripe event JSON (forwarded as-is).
+      responses:
+        "200":
+          description: Verified event (processed or duplicate).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  outcome:
+                    type: string
+                    enum: [PROCESSED, DUPLICATE_SKIPPED, FAILED]
+        "400":
+          description: Signature verification failed.
+  /auth/demo/login:
+    post:
+      tags: [Auth (demo)]
+      summary: Demo login (username + password, MFA may be required)
+      description: Public endpoint of the demo identity provider.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Tokens, or an MFA challenge when MFA is enabled.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401":
+          description: Invalid username or password (generic — no user enumeration).
+        "404":
+          description: Demo login is disabled.
+        "423":
+          description: Account locked after too many failed attempts.
+        "429":
+          description: Too many login attempts from this client.
+  /auth/demo/refresh:
+    post:
+      tags: [Auth (demo)]
+      summary: Rotate a refresh token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200":
+          description: New access + refresh tokens (old refresh token is revoked).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401":
+          description: Refresh token invalid, expired or already used.
+        "404":
+          description: Demo login is disabled.
+  /auth/logout:
+    post:
+      tags: [Auth (demo)]
+      summary: Log out (revoke one refresh token)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200": { description: Logged out. }
+  /auth/logout-all:
+    post:
+      tags: [Auth (demo)]
+      summary: Revoke all sessions for the caller
+      responses:
+        "200": { description: All sessions revoked. }
+  /auth/sessions:
+    get:
+      tags: [Auth (demo)]
+      summary: List the caller's sessions
+      responses:
+        "200":
+          description: Sessions (family ids, devices, last use).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SessionInfo" }
+  /auth/sessions/{familyId}:
+    delete:
+      tags: [Auth (demo)]
+      summary: Revoke one session family
+      parameters:
+        - name: familyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Session revoked. }
+        "404": { description: Session not found. }
+  /auth/demo/mfa/challenge:
+    post:
+      tags: [Auth (demo)]
+      summary: Answer an MFA challenge during login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challengeToken, code]
+              properties:
+                challengeToken: { type: string }
+                code: { type: string }
+      responses:
+        "200":
+          description: Tokens (MFA satisfied).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401":
+          description: Invalid/expired challenge token, or wrong TOTP code.
+  /auth/demo/mfa/status:
+    get:
+      tags: [Auth (demo)]
+      summary: Whether the caller has MFA enrolled
+      responses:
+        "200":
+          description: MFA status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enrolled: { type: boolean }
+  /auth/demo/mfa/enroll:
+    post:
+      tags: [Auth (demo)]
+      summary: Start MFA enrolment (returns a TOTP secret/QR payload)
+      responses:
+        "200":
+          description: Enrolment data.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret: { type: string }
+                  otpauthUri: { type: string }
+                  note: { type: string }
+  /auth/demo/mfa/verify:
+    post:
+      tags: [Auth (demo)]
+      summary: Verify a TOTP code to complete enrolment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: MFA enrolled. }
+  /auth/demo/mfa/disable:
+    post:
+      tags: [Auth (demo)]
+      summary: Disable MFA for the caller
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: MFA disabled. }
+  /auth/admin/invitations:
+    post:
+      tags: [Auth (demo)]
+      summary: Invite a user to a tenant (OWNER only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, tenantId]
+              properties:
+                username: { type: string }
+                tenantId: { type: string, format: uuid }
+                roles:
+                  type: array
+                  items: { type: string }
+                subjects:
+                  type: array
+                  items: { type: string }
+      responses:
+        "201":
+          description: Invitation created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvitationResponse" }
+        "403":
+          description: Caller lacks OWNER.
+  /auth/demo/accept-invitation:
+    post:
+      tags: [Auth (demo)]
+      summary: Accept an invitation and set a password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "201":
+          description: Invitation accepted — tokens returned (see /auth/demo/login).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "400":
+          description: Invitation data invalid.
+        "401":
+          description: Invitation invalid, expired or already used.
+  /auth/admin/audit:
+    get:
+      tags: [Auth (demo)]
+      summary: Auth audit log (OWNER or ADMIN)
+      responses:
+        "200":
+          description: Audit entries (last 100).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AuditEvent" }
+  /auth/oidc/config:
+    get:
+      tags: [Auth (demo)]
+      summary: OIDC discovery config for the demo provider
+      security: []
+      responses:
+        "200":
+          description: OIDC configuration.
+          content:
+            application/json:
+              schema: { type: object }
+  /.well-known/jwks.json:
+    get:
+      tags: [Auth (demo)]
+      summary: Public JWKS for verifying demo JWTs
+      security: []
+      responses:
+        "200":
+          description: JSON Web Key Set.
+          content:
+            application/json:
+              schema: { type: object }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        JWT from the identity provider; the `roles` claim carries
+        TENANT_ADMIN, BILLING_OPS or READ_ONLY, and `tenant_id` scopes
+        every read and write.
+  parameters:
+    SubscriptionId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    Money:
+      type: object
+      required: [cents, currency]
+      properties:
+        cents: { type: integer, format: int64 }
+        currency: { type: string, example: "USD" }
+    Proration:
+      type: object
+      properties:
+        creditForUnusedOldPlan: { $ref: "#/components/schemas/Money" }
+        chargeForNewPlan: { $ref: "#/components/schemas/Money" }
+        netDue: { $ref: "#/components/schemas/Money" }
+    Subscription:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        planId: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [TRIALING, ACTIVE, PAST_DUE, UNPAID, CANCELED, INCOMPLETE, INCOMPLETE_EXPIRED, DUNNING]
+        stripeSubscriptionId: { type: string, nullable: true }
+        currentPeriodStart: { type: string, format: date-time, nullable: true }
+        currentPeriodEnd: { type: string, format: date-time, nullable: true }
+        trialEndsAt: { type: string, format: date-time, nullable: true }
+        cancelAtPeriodEnd: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    Invoice:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        subscriptionId: { type: string, format: uuid, nullable: true }
+        number: { type: string }
+        amountCents: { type: integer, format: int64 }
+        amountPaidCents: { type: integer, format: int64 }
+        currency: { type: string, example: "USD" }
+        status:
+          type: string
+          enum: [DRAFT, OPEN, PAID, VOID, UNCOLLECTIBLE]
+        stripeInvoiceId: { type: string, nullable: true }
+        dueAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    LedgerEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        postingId: { type: string, format: uuid }
+        accountId: { type: string, format: uuid }
+        debitCents: { type: integer, format: int64 }
+        creditCents: { type: integer, format: int64 }
+        currency: { type: string }
+        memo: { type: string }
+        previousHash: { type: string }
+        entryHash: { type: string }
+        idempotencyKey: { type: string, nullable: true }
+        postedAt: { type: string, format: date-time }
+    DunningAttempt:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        subscriptionId: { type: string, format: uuid }
+        invoiceId: { type: string, format: uuid, nullable: true }
+        attemptNumber: { type: integer }
+        outcome:
+          type: string
+          enum: [RETRY_SCHEDULED, RETRIED, RECOVERED, EXHAUSTED, CANCELED]
+        nextRetryAt: { type: string, format: date-time, nullable: true }
+        failureReason: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+    Drift:
+      type: object
+      properties:
+        stripeSubscriptionId: { type: string }
+        localStatus:
+          type: string
+          enum: [TRIALING, ACTIVE, PAST_DUE, UNPAID, CANCELED, INCOMPLETE, INCOMPLETE_EXPIRED, DUNNING]
+        stripeStatus: { type: string, nullable: true, description: "Null when the subscription is present locally but missing from the Stripe snapshot." }
+        detail: { type: string }
+    ErrorResponse:
+      type: object
+      properties:
+        error: { type: string, example: "bad_request" }
+        detail: { type: string }
+    ParsedInvoice:
+      type: object
+      description: >-
+        Parser output. Field names are snake_case (the parser is Python).
+        Uncertain fields are null with a note in exceptions[] — never guessed.
+      properties:
+        invoice_number: { type: string, nullable: true }
+        vendor: { type: string, nullable: true }
+        amount_cents: { type: integer, format: int64, nullable: true }
+        currency: { type: string, example: "USD" }
+        invoice_date: { type: string, nullable: true }
+        subscription_id: { type: string, nullable: true }
+        exceptions:
+          type: array
+          items: { type: string }
+    MatchResult:
+      type: object
+      properties:
+        invoice: { $ref: "#/components/schemas/ParsedInvoice" }
+        matched: { type: boolean }
+        matched_posting_id: { type: string, nullable: true, description: "The centledger invoice id a human should review." }
+        reason: { type: string }
+# ---------------------------------------------------------------------------
+# Invoice parser (Python/FastAPI, port 8000) — separate service, separate
+# spec. FastAPI also serves its own generated docs at /docs when running.
+# The parser holds no customer data and stores nothing.
+#   GET  /health      -> {"status": "ok", "service": "centledger-invoice-parser"}
+#   POST /parse/text  {"text": "..."}            -> ParsedInvoice
+#   POST /parse/csv   {"csv": "..."}             -> ParsedInvoice[]
+#   POST /match       {"invoices": [...], "ledger_entries": [...]}
+#                     -> {"results": [...], "matched": n, "exceptions": n}
+# ParsedInvoice: invoice_number, vendor, amount_cents, currency, invoice_date,
+# subscription_id (all nullable except currency), plus
+# exceptions[] for anything uncertain — uncertain fields are surfaced
+# for human review, never guessed. See invoice-parser/README.md.
+# ---------------------------------------------------------------------------
+    SubscriptionPage:
+      type: object
+      description: Cursor page — items, nextCursor (null when there is no next page), hasMore.
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Subscription" }
+        nextCursor: { type: string, nullable: true, description: "Opaque cursor; pass back verbatim. Null when hasMore is false." }
+        hasMore: { type: boolean }
+    LedgerEntryPage:
+      type: object
+      description: Cursor page — items, nextCursor (null when there is no next page), hasMore.
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/LedgerEntry" }
+        nextCursor: { type: string, nullable: true, description: "Opaque cursor; pass back verbatim. Null when hasMore is false." }
+        hasMore: { type: boolean }
+    TokenResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        tokenType: { type: string, example: "Bearer" }
+        expiresIn: { type: integer, format: int64, description: "Access-token lifetime in seconds." }
+        tenantId: { type: string, format: uuid }
+        roles:
+          type: array
+          items: { type: string }
+    SessionInfo:
+      type: object
+      properties:
+        familyId: { type: string }
+        username: { type: string }
+        deviceLabel: { type: string, description: "Truncated User-Agent." }
+        ip: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    AuditEvent:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        type: { type: string, example: "login_success" }
+        username: { type: string, nullable: true }
+        tenantId: { type: string, nullable: true }
+        detail: { type: string }
+    InvitationResponse:
+      type: object
+      properties:
+        invitationToken: { type: string, description: "Demo only: no email is sent; the token is returned so the demo can complete the flow." }
+        username: { type: string }
+        tenantId: { type: string, format: uuid }
+        roles:
+          type: array
+          items: { type: string }
+        expiresAt: { type: string, format: date-time }
+        note: { type: string }
