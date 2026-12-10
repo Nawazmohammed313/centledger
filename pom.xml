@@ -22,7 +22,7 @@
     <spotless.version>2.44.0</spotless.version>
     <springdoc.version>2.6.0</springdoc.version>
     <jacoco.version>0.8.12</jacoco.version>
-    <sonar.maven.plugin.version>3.11.0.4183</sonar.maven.plugin.version>
+    <sonar.maven.plugin.version>5.9.0.7382</sonar.maven.plugin.version>
     <!-- SonarQube / SonarCloud (docs/SONAR.md). The Maven plugin analyses
          the Java sources; the repo-wide scan (Java + TypeScript + Python) runs in CI via sonar-scanner, driven by
          sonar-project.properties. sonar.host.url defaults to a local
