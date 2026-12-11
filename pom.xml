@@ -27,7 +27,7 @@
          is the Resilience4j release for Spring Boot 3.3.x. -->
     <resilience4j.version>2.2.0</resilience4j.version>
     <jacoco.version>0.8.12</jacoco.version>
-    <sonar.maven.plugin.version>3.11.0.4183</sonar.maven.plugin.version>
+    <sonar.maven.plugin.version>5.9.0.7382</sonar.maven.plugin.version>
     <!-- SonarQube / SonarCloud (docs/SONAR.md). The Maven plugin analyses
          the Java sources; the repo-wide scan (Java + TypeScript + Python) runs in CI via sonar-scanner, driven by
          sonar-project.properties. sonar.host.url defaults to a local
