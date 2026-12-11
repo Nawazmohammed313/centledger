@@ -18,7 +18,7 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <spring-boot.version>3.3.5</spring-boot.version>
     <stripe.version>26.12.0</stripe.version>
-    <testcontainers.version>1.20.3</testcontainers.version>
+    <testcontainers.version>1.21.4</testcontainers.version>
     <spotless.version>2.44.0</spotless.version>
     <springdoc.version>2.6.0</springdoc.version>
     <!-- Resilience4j is not version-managed by Spring Boot 3.3.5's BOM,
