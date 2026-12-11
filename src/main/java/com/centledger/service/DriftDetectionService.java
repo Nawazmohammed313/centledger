@@ -2,10 +2,11 @@ package com.centledger.service;
 
 import com.centledger.model.Subscription;
 import com.centledger.model.SubscriptionStatus;
-import com.centledger.repository.Repositories.SubscriptionRepository;
+import com.centledger.repository.SubscriptionRepository;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.springframework.stereotype.Service;
 
 /**
  * Subscription-state drift detection: compare the local subscription state with what Stripe reports

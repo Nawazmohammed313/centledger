@@ -5,20 +5,38 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.centledger.model.LedgerAccount;
-import com.centledger.repository.Repositories.LedgerAccountRepository;
-import com.centledger.repository.Repositories.LedgerEntryRepository;
+import com.centledger.repository.LedgerAccountRepository;
+import com.centledger.repository.LedgerEntryRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
 /** Ledger edges: leg validation, multi-currency postings, reversals, empty tenant. */
 @DataJpaTest
-@Import({LedgerService.class, HashChainService.class})
+@Import({
+  LedgerService.class,
+  HashChainService.class,
+  BillingEventPublisher.class,
+  OutboxService.class,
+  LedgerEdgeCasesTest.TestConfig.class
+})
 class LedgerEdgeCasesTest {
+
+  /** ObjectMapper for BillingEventPublisher: the @DataJpaTest slice does not provide one. */
+  @TestConfiguration
+  static class TestConfig {
+    @Bean
+    ObjectMapper objectMapper() {
+      return new ObjectMapper();
+    }
+  }
 
   @Autowired LedgerEntryRepository entries;
   @Autowired LedgerAccountRepository accounts;

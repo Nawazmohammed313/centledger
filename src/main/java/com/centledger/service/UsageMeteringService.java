@@ -1,7 +1,7 @@
 package com.centledger.service;
 
 import com.centledger.model.UsageRecord;
-import com.centledger.repository.Repositories.UsageRecordRepository;
+import com.centledger.repository.UsageRecordRepository;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;

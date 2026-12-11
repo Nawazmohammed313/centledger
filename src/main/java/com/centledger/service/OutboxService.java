@@ -1,7 +1,7 @@
 package com.centledger.service;
 
 import com.centledger.model.OutboxEvent;
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import java.util.UUID;
 import org.slf4j.MDC;
 import org.springframework.stereotype.Service;

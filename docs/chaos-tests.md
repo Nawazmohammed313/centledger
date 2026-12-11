@@ -40,7 +40,9 @@ on failure).
   Steps are in `docs/runbooks/dlq-replay.md`.
 - **Outbox relay killed mid-batch:** stop the API while the outbox
   has unpublished rows, restart it, and confirm every row publishes
-  exactly once (consumers deduplicate on `eventId`).
+  (at-least-once; consumers deduplicate on `eventId`, so a redelivery
+  after a crash between broker ack and marking the row published is
+  expected, not a bug).
 - **Drift after a missed event:** the drift report
   (`POST /api/v1/billing/drift`) is the detector for a subscription
   whose local state disagrees with Stripe; run it after any

@@ -18,10 +18,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Stripe webhook endpoint. Always returns 200 for a verified event — including duplicates — because
- * Stripe retries any non-2xx response, and a retry must never double-process. A failed signature
- * returns 400. See StripeWebhookService for the claim-then-dispatch order. Outcomes are recorded in
- * {@link CentledgerMetrics} by Stripe event type (a bounded set) and outcome, for the webhook alert
- * rules.
+ * Stripe retries any non-2xx response, and a retry must never double-process. A duplicate of an
+ * already-processed event replays the saved response body from the idempotency table (ADR-0013), so
+ * Stripe sees exactly what it saw the first time. A failed signature returns 400. See
+ * StripeWebhookService for the claim-then-dispatch order. Outcomes are recorded in {@link
+ * CentledgerMetrics} by Stripe event type (a bounded set) and outcome, for the webhook alert rules.
  */
 @RestController
 @RequestMapping("/api/v1/webhooks")
@@ -71,10 +72,32 @@ public class WebhookController {
     try {
       StripeWebhookService.Outcome outcome = webhooks.handle(payload, sigHeader);
       metrics.webhook(eventTypeOf(payload), outcome.name());
+      if (outcome == StripeWebhookService.Outcome.DUPLICATE_SKIPPED) {
+        // Replay the saved response, if the first delivery recorded one.
+        // A duplicate of a failed event has no saved response and gets the
+        // standard duplicate body instead (it is never replayed as a success).
+        String eventId = eventIdOf(payload);
+        if (eventId != null) {
+          String saved = webhooks.savedResponse(eventId).orElse(null);
+          if (saved != null) {
+            return ResponseEntity.ok(saved);
+          }
+        }
+      }
       return ResponseEntity.ok("{\"outcome\":\"" + outcome + "\"}");
     } catch (IllegalArgumentException e) {
       metrics.webhook(eventTypeOf(payload), "SIGNATURE_FAILED");
       return ResponseEntity.badRequest().body("{\"error\":\"signature verification failed\"}");
+    }
+  }
+
+  /** Best-effort event id for the replay lookup only; never trusted for dispatch. */
+  private String eventIdOf(String payload) {
+    try {
+      String id = mapper.readTree(payload).path("id").asText(null);
+      return id == null || id.isBlank() ? null : id;
+    } catch (Exception e) {
+      return null;
     }
   }
 

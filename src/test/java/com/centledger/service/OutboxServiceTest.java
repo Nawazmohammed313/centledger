@@ -6,7 +6,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.centledger.model.OutboxEvent;
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;

@@ -39,7 +39,7 @@ only — no card data, same as the Kafka payloads. `tenants` and
 Tenants are seeded by Flyway; the application resolves them from the
 JWT claim at request time (`TenantContext`) and never reads the table
 through JPA — there is intentionally no `TenantRepository`
-(see `Repositories.java`).
+(see `src/main/java/com/centledger/repository/PlanRepository.java`).
 
 ### `plans` (seeded catalogue)
 Seeded in V1: `starter` $29.00/14-day trial, `growth` $99.00/14-day
@@ -148,6 +148,32 @@ are the DLQ replay input; see `docs/runbooks/dlq-replay.md`).
 
 Index (V2): `(status, received_at)` — failed-webhook triage, newest first.
 
+### `idempotency_keys` (V3 — DB-backed idempotency, ADR-0013)
+
+One row per logical request, keyed by `(scope, key)`. The
+`webhook_events` claim records *that* an event was seen; this table
+records *what was answered*, so a duplicate delivery replays the
+saved response instead of re-executing the handler. Webhook rows are
+retained (`expires_at` NULL) as the audit trail of what Stripe was
+told.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | UUID PK | |
+| `scope` | TEXT | e.g. `stripe-webhook` |
+| `idempotency_key` | TEXT | Stripe event id (webhook scope) |
+| `tenant_id` | UUID → `tenants(id)`, nullable | Unknown at claim time for webhooks |
+| `request_hash` | TEXT, nullable | Caller-supplied request fingerprint |
+| `response_status` | INT | HTTP status returned the first time |
+| `response_body` | TEXT | Response body returned the first time |
+| `created_at` | TIMESTAMPTZ | |
+| `expires_at` | TIMESTAMPTZ, nullable | NULL = retained; set for expirable scopes |
+
+**Constraint:** `UNIQUE (scope, idempotency_key)` — the guard. RLS is
+deliberately not enabled (the webhook handler looks a key up before
+any tenant is established), same as `webhook_events`. Indexes:
+`(scope, idempotency_key)`, `(expires_at) WHERE expires_at IS NOT NULL`.
+
 ### `usage_records`
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -178,10 +204,13 @@ subscription_id)`, `(tenant_id, subscription_id, metric)` (V2).
 
 Indexes: `(subscription_id)`, `(subscription_id, next_retry_at)` (V2).
 
-### `outbox_events` (V2 — transactional outbox, ADR-0005)
+### `outbox_events` (V2 — transactional outbox, ADR-0005, ADR-0012)
 Event rows written in the same transaction as the business change
 and relayed to Kafka by `OutboxRelay`. This closes the dual-write
-window ADR-0005 documented in the pre-outbox design.
+window ADR-0005 documented in the pre-outbox design. Since ADR-0012
+the ledger itself stages an event on every fresh posting, so the
+relay always has work — the outbox is the PAL-style local queue, not
+just a publisher utility.
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -203,15 +232,22 @@ claim query, oldest first), `(tenant_id, created_at)`.
 
 1. **Money is integer cents** — no float columns near money.
 2. **Every posting balances** — debits equal credits per `posting_id`
-   (checked before write; `LedgerBalanceTest`).
+   (checked before write; `LedgerBalanceTest`). Postings go through
+   a template verified sum-to-zero for every input combination
+   (ADR-0011; `LedgerTemplateTest`).
 3. **Entries are append-only and hash-chained** — tampering is
    detectable via `verify-chain`; corrections are reversing entries.
 4. **A webhook is processed at most once** — `webhook_events` PK
-   claimed before dispatch.
+   claimed before dispatch; a duplicate replays the saved response
+   from `idempotency_keys` (ADR-0013).
 5. **A tenant sees only its own rows** — application scoping *and*
    Postgres RLS.
 6. **Usage is not double-counted** — `usage_records
    (tenant_id, idempotency_key)` UNIQUE.
+7. **An event is never lost between Postgres and Kafka** — the
+   outbox row commits in the same transaction as the business change
+   (ADR-0012); delivery is at-least-once, consumers deduplicate on
+   `event_id`.
 
 ## What is deliberately not here
 

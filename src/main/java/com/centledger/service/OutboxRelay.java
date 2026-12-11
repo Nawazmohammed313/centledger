@@ -1,7 +1,7 @@
 package com.centledger.service;
 
 import com.centledger.model.OutboxEvent;
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import com.centledger.service.metrics.CentledgerMetrics;
 import java.util.List;
 import org.slf4j.Logger;

@@ -2,7 +2,7 @@ package com.centledger.web;
 
 import com.centledger.config.TenantContext;
 import com.centledger.model.Invoice;
-import com.centledger.repository.Repositories.InvoiceRepository;
+import com.centledger.repository.InvoiceRepository;
 import com.centledger.service.InvoiceParserClient;
 import com.centledger.service.InvoiceParserClient.LedgerEntryRefDto;
 import com.centledger.service.InvoiceParserClient.MatchResponseDto;

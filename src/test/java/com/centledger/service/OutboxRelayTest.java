@@ -10,7 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.centledger.model.OutboxEvent;
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import com.centledger.service.metrics.CentledgerMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;

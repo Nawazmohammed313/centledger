@@ -5,8 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.centledger.model.Plan;
 import com.centledger.model.Subscription;
-import com.centledger.repository.Repositories.PlanRepository;
-import com.centledger.repository.Repositories.SubscriptionRepository;
+import com.centledger.repository.PlanRepository;
+import com.centledger.repository.SubscriptionRepository;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;

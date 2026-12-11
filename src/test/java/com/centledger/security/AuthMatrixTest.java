@@ -10,9 +10,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.centledger.config.TenantFilter;
 import com.centledger.platform.LedgerBalanceCache;
-import com.centledger.repository.Repositories.DunningAttemptRepository;
-import com.centledger.repository.Repositories.InvoiceRepository;
-import com.centledger.repository.Repositories.LedgerEntryRepository;
+import com.centledger.repository.DunningAttemptRepository;
+import com.centledger.repository.InvoiceRepository;
+import com.centledger.repository.LedgerEntryRepository;
 import com.centledger.service.DriftDetectionService;
 import com.centledger.service.LedgerService;
 import com.centledger.service.UsageMeteringService;
@@ -28,9 +28,9 @@ import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.security.oauth2.jwt.BadJwtException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.JwtException;
 import org.springframework.test.web.servlet.MockMvc;
 
 /**
@@ -105,7 +105,10 @@ class AuthMatrixTest {
 
   @Test
   void expiredTokenIs401() throws Exception {
-    when(jwtDecoder.decode("token")).thenThrow(new JwtException("expired"));
+    // A real decoder throws BadJwtException for an expired token, and the provider turns
+    // that into a 401; a plain JwtException is instead wrapped in AuthenticationServiceException
+    // and escapes the filter, so the stub must throw what a real decoder throws.
+    when(jwtDecoder.decode("token")).thenThrow(new BadJwtException("expired"));
     mvc.perform(
             post("/api/v1/billing/drift")
                 .header("Authorization", "Bearer token")
@@ -141,7 +144,11 @@ class AuthMatrixTest {
 
   @Test
   void billingOpsAndOwnerCanWrite() throws Exception {
-    when(ledgerService.post(eq(TENANT_A), any(), any(), eq("key-1"))).thenReturn(UUID.randomUUID());
+    // The controller posts through the two_leg_posting template (ADR-0011), not the raw
+    // post() — the stub must match the call the controller actually makes.
+    when(ledgerService.postWithTemplate(
+            eq(TENANT_A), eq("two_leg_posting"), any(), any(), any(), eq("key-1")))
+        .thenReturn(UUID.randomUUID());
     when(driftService.detect(any())).thenReturn(List.of());
     when(usageService.record(eq(TENANT_A), any(), eq("api_calls"), anyLong(), eq("usage-1")))
         .thenReturn(true);

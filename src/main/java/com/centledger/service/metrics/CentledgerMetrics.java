@@ -1,6 +1,6 @@
 package com.centledger.service.metrics;
 
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;

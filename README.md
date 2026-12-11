@@ -78,6 +78,30 @@ contracts: [`docs/event-contracts.md`](docs/event-contracts.md).
 Service map (API, ledger, parser — what is a service, what stays in
 the API, and why): [`docs/service-map.md`](docs/service-map.md).
 
+## How this maps to Adyen
+
+centledger is modelled on **Adyen's published architecture** — the
+patterns, not the code. Adyen's implementation is closed-source;
+everything here is original code, and there is no affiliation. Full
+attribution with exact source posts:
+[`docs/real-world-model.md`](docs/real-world-model.md).
+
+| Adyen pattern (published) | What centledger does | Where |
+|---|---|---|
+| Accounting records only via **templates**, mathematically verified sum-to-zero | `LedgerTemplate` / `LedgerTemplates`: every posting goes through a template whose per-amount debit/credit coefficients are proved to net to 0 — for every input, not just one test case. A non-zero-sum template cannot be constructed. | ADR-0011 |
+| **PAL**: stateless edge, local Postgres queue + forwarder; edge never writes central DBs | `outbox_events` table + `OutboxRelay`: every fresh ledger posting stages its event in the same transaction as the legs; the relay publishes to Kafka afterwards. Kafka down never blocks a posting. | ADR-0012 |
+| Edge: availability + low latency; accounting: accuracy + reliability | Postings commit synchronously in one transaction; only fan-out is async. Delivery is at-least-once with idempotent consumers — exactly-once is never claimed. | ADR-0012 |
+| Java monorepo, PostgreSQL as the store | Java 21 / Spring Boot, PostgreSQL 16 as the only system of record. | `docs/architecture.md` |
+| Idempotency as a first-class contract | DB-backed `idempotency_keys` (V3): the first response is saved and replays verbatim on a duplicate delivery, Stripe-style. | ADR-0013 |
+
+What was deliberately **not** copied: Adyen's scale (50 rows per
+payment, sharded accounting clusters, 50 TB databases), CockroachDB
+at the edge, Kafka exactly-once, and "design for 20x" as a sizing
+claim. This project is one Postgres database, local-only, with no
+scale figures claimed — see
+[`docs/real-world-model.md`](docs/real-world-model.md) and the
+honest limits in [`docs/architecture.md`](docs/architecture.md).
+
 ## Dashboard (what you would see)
 
 There is no screenshot of the running product in this repo. The
@@ -155,9 +179,9 @@ the tab).
 
 | Senior skill | Where it lives in this repo |
 |---|---|
-| Event-driven design | Kafka topics + envelope contracts (`docs/event-contracts.md`, `BillingEventPublisher`, `KafkaConfig`); at-least-once delivery with idempotent consumers; **transactional outbox** (`OutboxService`, `OutboxRelay`) — the ADR-0005 dual-write gap is closed |
-| Idempotency | Stripe event-id claim-before-dispatch (`StripeWebhookService`), ledger posting keys (`LedgerService`), usage keys (`UsageMeteringService`); Redis fast-path, Postgres unique constraints as the guarantee |
-| Double-entry ledger | `LedgerService` (balanced-posting enforcement), `Money` (integer cents), `HashChainService` (SHA-256 chain), `LedgerBalanceTest` |
+| Event-driven design | Kafka topics + envelope contracts (`docs/event-contracts.md`, `BillingEventPublisher`, `KafkaConfig`); at-least-once delivery with idempotent consumers; **transactional outbox** (`OutboxService`, `OutboxRelay`) — every fresh ledger posting stages its event in the same transaction (ADR-0012, the Adyen PAL pattern) |
+| Idempotency | Stripe event-id claim-before-dispatch (`StripeWebhookService`), ledger posting keys (`LedgerService`), usage keys (`UsageMeteringService`); **DB-backed `idempotency_keys` with saved-response replay** (ADR-0013, Flyway V3); Redis fast-path, Postgres unique constraints as the guarantee |
+| Double-entry ledger | `LedgerService` (balanced-posting enforcement), `LedgerTemplate` / `LedgerTemplates` (templates verified sum-to-zero for every input, ADR-0011), `Money` (integer cents), `HashChainService` (SHA-256 chain), `LedgerBalanceTest`, `LedgerTemplateTest` |
 | Reconciliation | Drift detection (`DriftDetectionService`), invoice→ledger matching (`invoice-parser/app/matcher.py`, exact-match-only), hash-chain verification |
 | Multi-tenancy | `tenant_id` on every query + Postgres RLS (`V1__init.sql`), JWT `tenant_id` claim (`TenantFilter`), `TenantIsolationTest` |
 | Observability | Actuator + Prometheus metrics, `monitoring/prometheus.yml`, Grafana dashboard JSON, structured logging with correlation/trace ids, OpenTelemetry tracing (Jaeger), alert rules, DLQ + incident runbooks (`docs/runbooks/`) |
@@ -315,7 +339,7 @@ docs (`/docs`, `/openapi.json`) for a Python one.
 ## Tests
 
 ```bash
-./mvnw test                                   # Java unit tests, 181 methods in 32 classes (counted 2026-12-10; not run in this VM — no JVM)
+./mvnw test                                   # Java unit tests: 197 methods in 35 classes; 192 pass, measured 2026-12-11 (direct javac + JUnit Platform Console Launcher — `mvn` cannot run in this VM, Java TCP is blocked; the 5 failures are all InvoiceParserClientTest, which needs Java loopback HTTP that this VM blocks, and should pass under `mvn test` elsewhere)
 ./mvnw verify                                 # + Spotless format check + JaCoCo report (target/site/jacoco/)
 ./mvnw verify -Pintegration                   # + Testcontainers integration tests (*IT, needs Docker)
 ./mvnw package -DskipTests                    # build the runnable jar without running tests
@@ -326,7 +350,10 @@ cd frontend && npm test                    # Vitest — 6 tests, 2 files (measur
 | Suite | What it proves | Status |
 |---|---|---|
 | `ProrationServiceTest` | Half-period $30→$60 upgrade: $15.00 credit, $30.00 charge, $15.00 net | In repo |
-| `LedgerBalanceTest` | Balanced postings only; 100 synthetic postings reconcile to the cent; replay writes nothing new; tampering breaks the chain | In repo |
+| `LedgerBalanceTest` | Balanced postings only; 100 synthetic postings reconcile to the cent; replay writes nothing new; tampering breaks the chain; template postings write balanced legs; a fresh posting stages exactly one outbox event, a replay stages none | In repo |
+| `LedgerTemplateTest` | A non-zero-sum template is rejected (amount on one side only, same amount twice on one side, single leg); every built-in template verifies; proration template balances for arbitrary amounts | In repo |
+| `IdempotencyStoreTest` | Second record with same scope+key returns the first row; same key in another scope is separate; unknown key has no saved response | In repo |
+| `WebhookResponseReplayTest` | Duplicate Stripe delivery returns `DUPLICATE_SKIPPED` and replays the saved `{"outcome":"PROCESSED"}` response; no second row anywhere | In repo |
 | `DunningServiceTest` | Retries at +1d / +3d / +7d, then UNPAID; recovery restores ACTIVE | In repo |
 | `TenantIsolationTest` | Cross-tenant lookup returns empty even with a known id | In repo |
 | `WebhookIdempotencyTest` | Duplicate event id never re-processes; paid invoice not re-applied | In repo |
@@ -387,11 +414,14 @@ scripts/sonar-local.sh
 centledger/
   pom.xml / Dockerfile / docker-compose.yml
   src/main/java/com/centledger/   config · model · repository · service · web · security
-  src/main/resources/             application.yml, db/migration/V1__init.sql (schema + RLS)
+  src/main/resources/             application.yml, db/migration/V1__init.sql (schema + RLS),
+                                  V2__outbox_and_indexes.sql, V3__idempotency_keys.sql
   src/test/java/com/centledger/   proration · ledger · dunning · tenant isolation · webhooks
   invoice-parser/                 FastAPI service + tests + synthetic CSV
   docs/                           architecture.md · event-contracts.md · load-test-*.md
-    adr/0001-0006                 multi-tenancy · ledger · webhooks · parser · kafka/outbox · observability
+    adr/0001-0013                 multi-tenancy · ledger · webhooks · parser · kafka/outbox · observability
+                                  · templates · PAL outbox · db idempotency replay
+    real-world-model.md           what is modelled on Adyen/Stripe, exact sources, what was not copied
     runbooks/                     dlq-replay.md · incident.md
   monitoring/                     prometheus.yml · grafana-dashboard.json
   load-tests/                     k6-webhook.js · measure-parser.py
@@ -426,8 +456,8 @@ and no production audit has been performed.
 Read [`REVIEW.md`](REVIEW.md) — or start with these 3 files:
 
 1. `src/main/java/com/centledger/service/StripeWebhookService.java` — idempotency core
-2. `src/main/java/com/centledger/service/LedgerService.java` (+ `LedgerBalanceTest`) — the ledger
-3. `docs/adr/0005-kafka-vs-sync-outbox.md` — the honest trade-off, including the gap it names
+2. `src/main/java/com/centledger/service/LedgerService.java` (+ `LedgerTemplate.java`, `LedgerTemplates.java`, `LedgerBalanceTest`, `LedgerTemplateTest`) — the ledger
+3. `docs/adr/0011-double-entry-templates.md`, `docs/adr/0012-pal-style-outbox.md`, `docs/adr/0013-db-idempotency-replay.md` — why the Adyen patterns were chosen and what was not copied
 
 Then probe: why claim the webhook event id before dispatching? Why
 isn't Redis the idempotency store? What would you change first in

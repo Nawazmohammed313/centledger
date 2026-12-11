@@ -3,7 +3,7 @@ package com.centledger.web;
 import com.centledger.config.TenantContext;
 import com.centledger.model.Subscription;
 import com.centledger.platform.CursorPage;
-import com.centledger.repository.Repositories.SubscriptionRepository;
+import com.centledger.repository.SubscriptionRepository;
 import com.centledger.service.ProrationService;
 import com.centledger.service.SubscriptionService;
 import com.centledger.web.ApiDtos.CancelRequest;

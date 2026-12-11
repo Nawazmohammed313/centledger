@@ -6,6 +6,46 @@ starts here.
 
 ## [Unreleased]
 
+### Adyen-modelled architecture (2026-12-11)
+
+Modelled on Adyen's published architecture (see
+`docs/real-world-model.md` for the exact source posts). Original
+code throughout; no Adyen code copied, no affiliation.
+
+- Double-entry templates (ADR-0011): `LedgerTemplate` verifies
+  symbolically that every template sums to zero for every
+  combination of input amounts; `LedgerTemplates` is verified at
+  class-load time; `LedgerService.postWithTemplate` is the posting
+  path and the controller routes through `two_leg_posting`.
+  `LedgerTemplateTest` proves a non-zero-sum template is rejected.
+- PAL-style outbox, wired (ADR-0012): `LedgerService.post` now
+  stages a `ledger.posting.created` event in the same transaction
+  as the legs — the outbox finally has a producer. "Exactly-once"
+  wording removed from `docs/branching.md` and
+  `docs/chaos-tests.md` (at-least-once + idempotent consumers).
+- DB-backed idempotency with saved-response replay (ADR-0013):
+  Flyway V3 `idempotency_keys` table, `IdempotencyStore`, webhook
+  duplicates replay the saved `{"outcome":"PROCESSED"}` body;
+  failures are never replayed as successes. `IdempotencyStore.record`
+  looks the key up before inserting; a concurrent-race loser cannot
+  recover in the same transaction (the session is unusable after a
+  failed flush), so its transaction rolls back and the retry — for
+  webhooks, Stripe's redelivery — finds the winner's row.
+- Repositories were nested interfaces in a `Repositories` holder
+  class, which Spring Data silently ignores (`considerNestedRepositories`
+  defaults to false): no repository bean was ever created and the
+  application context could not start. Split into ten top-level
+  repository interfaces; also fixed the `@Query` methods that used
+  named parameters without `@Param` (`balanceCents`, `totalQuantity`)
+  and the `@WebMvcTest` slices that were missing `JwtEncoder` /
+  `AuditLogService` beans, the malformed `Bearer <redacted>` test
+  tokens, and the `JwtException` stubs (a real decoder throws
+  `BadJwtException`). Tests now run: 197 Java tests, see README.
+- Docs: `docs/architecture.md` rewritten around the Adyen model,
+  ADRs 0011–0013, `docs/real-world-model.md` (exact Adyen/Stripe
+  sources, what was not copied), `docs/data-model.md` updated
+  (V3 table, invariant 7), README "How this maps to Adyen" section.
+
 ### Quality pass — exceptional-engineer bar (2026-12-10)
 
 - Fixed `docker-compose.yml`: the `dashboard` service was indented

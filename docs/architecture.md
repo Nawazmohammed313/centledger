@@ -9,6 +9,31 @@ Project date: December 2026. This is a new portfolio project; all data
 is synthetic and all load figures are measured locally or labelled as
 targets (see `load-test-results.md`).
 
+## Real-world model
+
+centledger is **modelled on Adyen's published architecture** — the
+Java monorepo, PostgreSQL as the store, double-entry templates
+verified sum-to-zero, and the stateless PAL edge with a local
+Postgres queue + forwarder — with Stripe's ledger, webhook and
+idempotency contracts for the payment-facing side. The full
+attribution, with exact source posts and a list of what was
+deliberately *not* copied, is in
+[`docs/real-world-model.md`](real-world-model.md). The code is all
+original: Adyen's implementation is closed-source, nothing was
+copied, and there is no affiliation.
+
+The three Adyen patterns that shape this document:
+
+1. **Templates are the only way to post** (ADR-0011): every posting
+   goes through a `LedgerTemplate` verified to sum to zero for every
+   combination of input amounts.
+2. **The edge never writes the ledger's database** (ADR-0012): the
+   API writes only its local PostgreSQL; billing events reach Kafka
+   through a transactional outbox table + relay, never a direct send.
+3. **Availability at the edge, consistency in accounting**: a
+   posting commits in one transaction; Kafka fan-out may lag without
+   blocking the write.
+
 ## C4 — Level 1: System context
 
 ```
@@ -63,13 +88,19 @@ web/            REST controllers, DTO validation, GlobalExceptionHandler
   SubscriptionController, LedgerController, WebhookController,
   UsageAndBillingController, InvoiceParserController (parse/match via the parser service)
 service/        Business rules — no HTTP, no SQL in these classes
-  LedgerService          balanced postings, hash chain, idempotency
+  LedgerService          template postings, balanced-posting enforcement, hash chain, idempotency
+  LedgerTemplate         double-entry template + symbolic sum-to-zero verification (ADR-0011)
+  LedgerTemplates        built-in template registry, verified at class-load time
   ProrationService       integer-cents proration, half-up rounding
-  StripeWebhookService   signature verify → claim event id → dispatch
+  StripeWebhookService   signature verify → idempotency replay check → claim event id → dispatch
+  IdempotencyStore       DB-backed idempotency records with saved-response replay (ADR-0013)
   DunningService         +1d / +3d / +7d retry schedule, recovery
   UsageMeteringService   idempotent usage recording + aggregation
   DriftDetectionService  local vs Stripe state comparison
-  BillingEventPublisher  Kafka events (tenant id = partition key)
+  BillingEventPublisher  stages billing events into the outbox (ADR-0012)
+  OutboxService / OutboxRelay / OutboxKafkaPublisher
+                         transactional outbox: stage in the business transaction,
+                         relay to Kafka afterwards (PAL pattern)
   IdempotencyService     Redis fast-path (Postgres is the guarantee)
   InvoiceParserClient    REST client for the parser service: 1 s connect /
                          5 s read timeouts, ≤2 retries (5xx/I-O only),
@@ -93,6 +124,13 @@ ledger_entries  (id, tenant_id, posting_id, account_id, debit_cents,
                  credit_cents, currency, memo, previous_hash, entry_hash UNIQUE,
                  idempotency_key, posted_at)
                  CHECK (debit=0 OR credit=0); UNIQUE(tenant_id, idempotency_key)
+idempotency_keys (id, scope, key, tenant_id NULL, request_hash,
+                 response_status, response_body, created_at, expires_at NULL)
+                 UNIQUE(scope, key) — the durable idempotency record (ADR-0013, V3)
+outbox_events (id, tenant_id, topic, event_id UNIQUE, partition_key,
+               aggregate_id, event_type, payload, correlation_id,
+               created_at, published_at, attempts, last_error)
+               — the PAL-style local queue (ADR-0012, V2)
 invoices (id, tenant_id, subscription_id, number, amount_cents,
           amount_paid_cents, currency, status, stripe_invoice_id UNIQUE, due_at)
 webhook_events (id = Stripe event id PK, tenant_id, event_type, status,
@@ -103,7 +141,35 @@ dunning_attempts (id, tenant_id, subscription_id, invoice_id,
                   attempt_number, outcome, next_retry_at, failure_reason)
 ```
 
-Full DDL + RLS policies: `src/main/resources/db/migration/V1__init.sql`.
+Full DDL + RLS policies: `src/main/resources/db/migration/V1__init.sql`
+(schema + RLS), `V2__outbox_and_indexes.sql` (outbox),
+`V3__idempotency_keys.sql` (idempotency records). Templates are code,
+not rows: there is no templates table — a template is a reviewed
+definition in `LedgerTemplates`, not runtime data (ADR-0011).
+
+## The ledger, end to end
+
+A posting enters through exactly one path:
+
+1. The caller picks a template (`subscription_charge`,
+   `proration_change`, or the manual `two_leg_posting`) and supplies
+   amount names → integer cents and account roles → account ids.
+2. The template is verified sum-to-zero *symbolically* — for each
+   amount name, debit coefficients minus credit coefficients must be
+   0 — so the expansion balances for every input, not just this one.
+3. `LedgerService` re-checks the expanded legs, writes one
+   hash-chained row per leg, and stages a `ledger.posting.created`
+   event into `outbox_events` — all in **one database transaction**.
+   If any step fails, nothing is written and no event is owed.
+4. `OutboxRelay` publishes the staged row to Kafka afterwards. A
+   crash between the broker ack and marking the row published causes
+   a redelivery, which consumers deduplicate on `eventId`. Delivery
+   is at-least-once; exactly-once is not claimed (ADR-0012).
+
+Money is integer cents everywhere (`Money`, `long`); no floating
+point. Corrections are reversing entries, never edits. Balances are
+recomputed by replaying legs; the hash chain is verified by
+recomputation (`verifyChain`).
 
 ## State machines
 
@@ -131,10 +197,25 @@ OPEN ──payment fails──▶ (stays OPEN, dunning starts) ──▶ UNCOLLE
 ### Webhook event
 
 ```
-RECEIVED ──▶ PROCESSED
-RECEIVED ──▶ DUPLICATE_SKIPPED   (event id already present)
-RECEIVED ──▶ FAILED              (handler error; see DLQ runbook)
+RECEIVED ──▶ PROCESSED   (response recorded in idempotency_keys)
+RECEIVED ──▶ DUPLICATE_SKIPPED   (event id already present, or saved response replayed)
+RECEIVED ──▶ FAILED              (handler error; see DLQ runbook; no response recorded)
 ```
+
+A duplicate of a *processed* event replays the saved response body
+verbatim. A duplicate of a *failed* event has no saved response and
+is answered with the standard duplicate body — it is never replayed
+as a success (ADR-0013).
+
+### Outbox event (PAL queue)
+
+```
+STAGED ──relay publishes──▶ PUBLISHED
+STAGED ──publish fails──▶ STAGED (attempts + 1, last_error recorded; retried next poll)
+```
+
+Rows are never auto-deleted or auto-dead-lettered — skipping a failed
+row would reorder a tenant's events.
 
 ## Security
 
@@ -155,7 +236,11 @@ RECEIVED ──▶ FAILED              (handler error; see DLQ runbook)
 - **Tenant isolation, two layers:** (1) every repository query is
   scoped by `tenant_id`; (2) Postgres RLS policies in `V1__init.sql`
   require `app.current_tenant` to match the row's `tenant_id`.
-  Tests: `TenantIsolationTest`.
+  Tests: `TenantIsolationTest`. Two tables deliberately have no RLS:
+  `outbox_events` (the relay reads across tenants by design) and
+  `idempotency_keys` (the webhook handler looks a key up before any
+  tenant is established) — both hold ids and small JSON bodies, no
+  card data.
 - **Stripe webhook auth:** HMAC signature verification with the
   endpoint secret, before any payload is parsed
   (`StripeWebhookService.handle`). Test mode only — `StripeConfig`
@@ -180,11 +265,21 @@ RECEIVED ──▶ FAILED              (handler error; see DLQ runbook)
   traces in responses). Webhook failures are stored with the error
   message on the `webhook_events` row for the DLQ runbook.
 
-## What is deliberately not here (yet)
+## Honest limits
 
-- Transactional outbox for Kafka publishing — see ADR-0005. Today
-  publishing is at-least-once with a logged failure; consumers are
-  idempotent, so the gap is bounded and documented, not hidden.
-- A Next.js dashboard — the API is the product surface. A dashboard
-  would read the same endpoints; see `CHANGELOG.md` roadmap.
-- Live Stripe — test mode only, by design.
+- **Not a production system.** No live cloud deployment, no live
+  Stripe keys, no measured Java latency/throughput figures. The
+  ledger has been exercised in unit/integration tests, not under
+  production load. Do not present it as production-ready.
+- **No scale numbers are claimed.** Adyen's figures (50 rows per
+  payment, thousands of inserts/sec, 50 TB clusters) describe
+  Adyen, not this project. centledger is one Postgres database.
+- **Templates cover postings, not the whole business yet.** The
+  invoice-paid webhook flow does not post through a template yet —
+  it is gated on per-tenant account provisioning (ADR-0011).
+- **No Kafka consumers exist yet.** Events are published to Kafka;
+  nothing in this repo consumes them. The outbox relay lag is the
+  metric that matters until a consumer lands.
+- **A Next.js dashboard exists** (`frontend/`) — the API is the
+  product surface and the dashboard reads the same endpoints.
+- **Live Stripe — test mode only, by design.**

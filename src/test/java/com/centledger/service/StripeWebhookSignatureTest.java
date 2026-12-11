@@ -9,9 +9,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.centledger.model.WebhookEvent;
-import com.centledger.repository.Repositories.InvoiceRepository;
-import com.centledger.repository.Repositories.SubscriptionRepository;
-import com.centledger.repository.Repositories.WebhookEventRepository;
+import com.centledger.repository.InvoiceRepository;
+import com.centledger.repository.SubscriptionRepository;
+import com.centledger.repository.WebhookEventRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -43,6 +43,7 @@ class StripeWebhookSignatureTest {
         mock(SubscriptionRepository.class),
         mock(InvoiceRepository.class),
         mock(DunningService.class),
+        mock(IdempotencyStore.class),
         new ObjectMapper(),
         WEBHOOK_SECRET);
   }

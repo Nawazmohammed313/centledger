@@ -21,6 +21,11 @@
     <testcontainers.version>1.20.3</testcontainers.version>
     <spotless.version>2.44.0</spotless.version>
     <springdoc.version>2.6.0</springdoc.version>
+    <!-- Resilience4j is not version-managed by Spring Boot 3.3.5's BOM,
+         so the version is pinned here; without it Maven fails model
+         building ('dependencies.dependency.version' is missing). 2.2.0
+         is the Resilience4j release for Spring Boot 3.3.x. -->
+    <resilience4j.version>2.2.0</resilience4j.version>
     <jacoco.version>0.8.12</jacoco.version>
     <sonar.maven.plugin.version>3.11.0.4183</sonar.maven.plugin.version>
     <!-- SonarQube / SonarCloud (docs/SONAR.md). The Maven plugin analyses
@@ -93,6 +98,7 @@
     <dependency>
       <groupId>io.github.resilience4j</groupId>
       <artifactId>resilience4j-spring-boot3</artifactId>
+      <version>${resilience4j.version}</version>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>

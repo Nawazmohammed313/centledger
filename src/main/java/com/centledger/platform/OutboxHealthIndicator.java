@@ -1,6 +1,6 @@
 package com.centledger.platform;
 
-import com.centledger.repository.Repositories.OutboxEventRepository;
+import com.centledger.repository.OutboxEventRepository;
 import java.time.Duration;
 import java.time.Instant;
 import org.springframework.boot.actuate.health.Health;

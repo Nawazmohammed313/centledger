@@ -3,9 +3,9 @@ package com.centledger.service;
 import com.centledger.model.Invoice;
 import com.centledger.model.SubscriptionStatus;
 import com.centledger.model.WebhookEvent;
-import com.centledger.repository.Repositories.InvoiceRepository;
-import com.centledger.repository.Repositories.SubscriptionRepository;
-import com.centledger.repository.Repositories.WebhookEventRepository;
+import com.centledger.repository.InvoiceRepository;
+import com.centledger.repository.SubscriptionRepository;
+import com.centledger.repository.WebhookEventRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stripe.exception.SignatureVerificationException;
@@ -21,17 +21,22 @@ import org.springframework.transaction.annotation.Transactional;
  * Stripe webhook handling — the idempotency core of this project.
  *
  * <p>Order of operations (do not reorder): 1. Verify the Stripe signature with the endpoint secret.
- * An unverified payload is rejected before anything is parsed or stored. 2. Claim the event id:
- * insert a WebhookEvent row keyed by Stripe event id. If the row already exists, this is a
+ * An unverified payload is rejected before anything is parsed or stored. 2. Replay check: if the
+ * event id already has a saved response in the idempotency table (ADR-0013), return
+ * DUPLICATE_SKIPPED — the controller replays the saved response body verbatim. 3. Claim the event
+ * id: insert a WebhookEvent row keyed by Stripe event id. If the row already exists, this is a
  * duplicate / retry — return DUPLICATE_SKIPPED and do nothing else. The unique primary key is the
- * guard; Redis (see IdempotencyService) is a fast-path cache only. 3. Dispatch on event type.
+ * guard; Redis (see IdempotencyService) is a fast-path cache only. 4. Dispatch on event type.
  * Handlers are written to be safe if run twice anyway (they look up by Stripe id and update, never
- * append blindly), because "at-least-once" delivery is the Stripe contract. 4. Out-of-order
+ * append blindly), because "at-least-once" delivery is the Stripe contract. 5. Out-of-order
  * delivery: each handler only moves a subscription forward if the event's Stripe `created`
  * timestamp is newer than the last one applied (stored on the subscription row via updatedAt
- * comparison in the reconciler). A stale event is recorded and skipped. 5. On handler failure the
- * row stays FAILED with the error message, so the DLQ/replay runbook (docs/runbooks/dlq-replay.md)
- * can retry it from the stored event id — never by re-charging the customer.
+ * comparison in the reconciler). A stale event is recorded and skipped. 6. On success the response
+ * is recorded in the idempotency table, in the same transaction as the dispatch, so a later
+ * duplicate replays it. On handler failure the row stays FAILED with the error message, and no
+ * idempotency response is recorded — the DLQ/replay runbook (docs/runbooks/dlq-replay.md) can retry
+ * it from the stored event id once the claim is cleared — never by re-charging the customer. A
+ * failed event is never replayed as if it had succeeded.
  *
  * <p>Stripe test mode only. No live keys are accepted by configuration validation in StripeConfig.
  */
@@ -51,10 +56,14 @@ public class StripeWebhookService {
    */
   static final long STALE_EVENT_TOLERANCE_SECONDS = 5;
 
+  /** Idempotency scope for Stripe webhook deliveries (ADR-0013); key = Stripe event id. */
+  static final String IDEMPOTENCY_SCOPE = "stripe-webhook";
+
   private final WebhookEventRepository webhookEvents;
   private final SubscriptionRepository subscriptions;
   private final InvoiceRepository invoices;
   private final DunningService dunning;
+  private final IdempotencyStore idempotency;
   private final ObjectMapper mapper;
   private final String webhookSecret;
 
@@ -63,12 +72,14 @@ public class StripeWebhookService {
       SubscriptionRepository subscriptions,
       InvoiceRepository invoices,
       DunningService dunning,
+      IdempotencyStore idempotency,
       ObjectMapper mapper,
       @Value("${stripe.webhook-secret:}") String webhookSecret) {
     this.webhookEvents = webhookEvents;
     this.subscriptions = subscriptions;
     this.invoices = invoices;
     this.dunning = dunning;
+    this.idempotency = idempotency;
     this.mapper = mapper;
     this.webhookSecret = webhookSecret;
   }
@@ -76,7 +87,8 @@ public class StripeWebhookService {
   /**
    * Verify signature, claim the event id, dispatch. Returns the outcome so the controller can
    * always answer Stripe with 200 for duplicates (Stripe retries anything else) and 200/400 as
-   * documented.
+   * documented. The saved response for a duplicate, if one was recorded, is available from {@link
+   * #savedResponse(String)} — the controller replays it verbatim.
    */
   @Transactional
   public Outcome handle(String payload, String sigHeader) {
@@ -85,6 +97,9 @@ public class StripeWebhookService {
       event = Webhook.constructEvent(payload, sigHeader, webhookSecret);
     } catch (SignatureVerificationException e) {
       throw new IllegalArgumentException("stripe signature verification failed", e);
+    }
+    if (idempotency.find(IDEMPOTENCY_SCOPE, event.getId()).isPresent()) {
+      return Outcome.DUPLICATE_SKIPPED;
     }
     if (webhookEvents.existsById(event.getId())) {
       return Outcome.DUPLICATE_SKIPPED;
@@ -97,6 +112,8 @@ public class StripeWebhookService {
       JsonNode data = mapper.readTree(payload).path("data").path("object");
       dispatch(event.getType(), data, event.getCreated());
       record.markProcessed();
+      idempotency.recordRetained(
+          IDEMPOTENCY_SCOPE, event.getId(), null, 200, "{\"outcome\":\"PROCESSED\"}");
       return Outcome.PROCESSED;
     } catch (Exception e) {
       record.setStatus(WebhookEvent.ProcessingStatus.FAILED);
@@ -104,6 +121,15 @@ public class StripeWebhookService {
       webhookEvents.save(record);
       return Outcome.FAILED;
     }
+  }
+
+  /**
+   * The response body saved when this event was first processed, if any. A duplicate delivery
+   * replays it verbatim instead of re-running the handler.
+   */
+  @Transactional(readOnly = true)
+  public Optional<String> savedResponse(String eventId) {
+    return idempotency.savedResponseBody(IDEMPOTENCY_SCOPE, eventId);
   }
 
   private void dispatch(String type, JsonNode object, Long stripeCreated) {

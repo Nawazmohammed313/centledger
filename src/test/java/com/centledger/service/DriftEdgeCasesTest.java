@@ -5,7 +5,7 @@ import static org.mockito.Mockito.when;
 
 import com.centledger.model.Subscription;
 import com.centledger.model.SubscriptionStatus;
-import com.centledger.repository.Repositories.SubscriptionRepository;
+import com.centledger.repository.SubscriptionRepository;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;

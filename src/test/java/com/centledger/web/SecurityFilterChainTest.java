@@ -10,7 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.centledger.config.TenantFilter;
 import com.centledger.model.Subscription;
-import com.centledger.repository.Repositories.SubscriptionRepository;
+import com.centledger.repository.SubscriptionRepository;
 import com.centledger.security.AuditLogService;
 import com.centledger.security.DemoKeyService;
 import com.centledger.security.SecurityConfig;
@@ -25,10 +25,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.domain.Pageable;
 import org.springframework.http.MediaType;
+import org.springframework.security.oauth2.jwt.BadJwtException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.JwtException;
 import org.springframework.test.web.servlet.MockMvc;
 
 /**
@@ -121,7 +122,8 @@ class SecurityFilterChainTest {
   void listIsScopedToTheClaimTenant() throws Exception {
     decoderReturns(jwtWith(TENANT_A, List.of("READ_ONLY")));
     Subscription sub = new Subscription(TENANT_A, UUID.randomUUID(), null);
-    when(repository.findAllByTenantId(TENANT_A)).thenReturn(List.of(sub));
+    // The controller lists through the paged overload, not the unpaged one.
+    when(repository.findAllByTenantId(eq(TENANT_A), any(Pageable.class))).thenReturn(List.of(sub));
 
     mockMvc
         .perform(get("/api/v1/subscriptions").header("Authorization", "Bearer test-token"))
@@ -130,7 +132,7 @@ class SecurityFilterChainTest {
     // The tenant id is never taken from the request: the repository is
     // asked for exactly the claim tenant, so no URL can leak another
     // tenant's subscriptions.
-    verify(repository).findAllByTenantId(TENANT_A);
+    verify(repository).findAllByTenantId(eq(TENANT_A), any(Pageable.class));
   }
 
   @Test
@@ -148,11 +150,19 @@ class SecurityFilterChainTest {
 
   @Test
   void expiredOrInvalidTokenIs401() throws Exception {
-    when(jwtDecoder.decode(any())).thenThrow(new JwtException("expired"));
+    // A real decoder throws BadJwtException for an expired or badly-signed token, and the
+    // provider turns that into a 401; a plain JwtException is instead wrapped in
+    // AuthenticationServiceException and escapes the filter, so the stub must throw what a
+    // real decoder throws.
+    // Consecutive stubbing, not two when() calls: re-stubbing with when() would invoke
+    // decode() once more, and the first stub throws, so the second when() itself would
+    // throw BadJwtException in the test method instead of in the request.
+    when(jwtDecoder.decode(any()))
+        .thenThrow(new BadJwtException("expired"))
+        .thenThrow(new BadJwtException("bad signature"));
     mockMvc
         .perform(get("/api/v1/subscriptions").header("Authorization", "Bearer test-token"))
         .andExpect(status().isUnauthorized());
-    when(jwtDecoder.decode(any())).thenThrow(new JwtException("bad signature"));
     mockMvc
         .perform(get("/api/v1/subscriptions").header("Authorization", "Bearer test-token"))
         .andExpect(status().isUnauthorized());

@@ -491,7 +491,9 @@ paths:
         Public by necessity — its authentication is the Stripe signature,
         verified before anything is parsed or stored. Always returns 200
         for a verified event, including duplicates (Stripe retries any
-        non-2xx response, and a retry must never double-process).
+        non-2xx response, and a retry must never double-process). A
+        duplicate of an already-processed event replays the saved
+        response from the idempotency table (ADR-0013).
         A failed signature returns 400. No security requirement on this
         operation: do not send a JWT.
       security: []

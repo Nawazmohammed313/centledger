@@ -7,14 +7,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.centledger.model.LedgerAccount;
 import com.centledger.model.LedgerEntry;
-import com.centledger.repository.Repositories.LedgerAccountRepository;
-import com.centledger.repository.Repositories.LedgerEntryRepository;
+import com.centledger.repository.LedgerAccountRepository;
+import com.centledger.repository.LedgerEntryRepository;
+import com.centledger.repository.OutboxEventRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
 /**
@@ -23,11 +28,27 @@ import org.springframework.context.annotation.Import;
  * tampered entry breaks verification.
  */
 @DataJpaTest
-@Import({LedgerService.class, HashChainService.class})
+@Import({
+  LedgerService.class,
+  HashChainService.class,
+  BillingEventPublisher.class,
+  OutboxService.class,
+  LedgerBalanceTest.TestConfig.class
+})
 class LedgerBalanceTest {
+
+  /** ObjectMapper for BillingEventPublisher: the @DataJpaTest slice does not provide one. */
+  @TestConfiguration
+  static class TestConfig {
+    @Bean
+    ObjectMapper objectMapper() {
+      return new ObjectMapper();
+    }
+  }
 
   @Autowired LedgerEntryRepository entries;
   @Autowired LedgerAccountRepository accounts;
+  @Autowired OutboxEventRepository outbox;
   @Autowired LedgerService ledger;
 
   private UUID tenantId;
@@ -136,5 +157,57 @@ class LedgerBalanceTest {
     assertEquals(expected, ledger.balanceCents(tenantId, cash));
     assertEquals(-expected, ledger.balanceCents(tenantId, revenue));
     assertTrue(ledger.verifyChain(tenantId));
+  }
+
+  @Test
+  void templatePostingWritesBalancedLegs() {
+    UUID postingId =
+        ledger.postWithTemplate(
+            tenantId,
+            "subscription_charge",
+            Map.of("amount", 9900L),
+            Map.of("cash", cash, "revenue", revenue),
+            "growth plan, Jan",
+            "idem-template-1");
+    List<LedgerEntry> legs = entries.findAllByPostingId(postingId);
+    assertEquals(2, legs.size());
+    long debits = legs.stream().mapToLong(LedgerEntry::getDebitCents).sum();
+    long credits = legs.stream().mapToLong(LedgerEntry::getCreditCents).sum();
+    assertEquals(9900, debits);
+    assertEquals(debits, credits);
+    assertTrue(ledger.verifyChain(tenantId));
+  }
+
+  @Test
+  void freshPostingStagesExactlyOneOutboxEvent() {
+    // ADR-0012 (PAL pattern): the outbox row is staged in the same
+    // transaction as the legs, so the relay can publish it after commit.
+    assertEquals(0, outbox.count());
+    UUID postingId =
+        ledger.post(
+            tenantId,
+            List.of(LedgerService.Leg.debit(cash, 9900), LedgerService.Leg.credit(revenue, 9900)),
+            "growth plan, Jan",
+            "idem-outbox-1");
+    assertEquals(1, outbox.count());
+    assertEquals("ledger.posting.created", outbox.findAll().get(0).getEventType());
+    assertEquals(postingId.toString(), outbox.findAll().get(0).getAggregateId());
+  }
+
+  @Test
+  void replayedPostingStagesNoSecondOutboxEvent() {
+    UUID first =
+        ledger.post(
+            tenantId,
+            List.of(LedgerService.Leg.debit(cash, 2900), LedgerService.Leg.credit(revenue, 2900)),
+            "starter plan",
+            "idem-outbox-replay");
+    ledger.post(
+        tenantId,
+        List.of(LedgerService.Leg.debit(cash, 2900), LedgerService.Leg.credit(revenue, 2900)),
+        "starter plan",
+        "idem-outbox-replay");
+    assertEquals(1, outbox.count());
+    assertEquals(first.toString(), outbox.findAll().get(0).getAggregateId());
   }
 }

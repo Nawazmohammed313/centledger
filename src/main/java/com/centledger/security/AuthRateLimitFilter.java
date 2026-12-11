@@ -83,7 +83,9 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
               : 0;
     }
     if (limited) {
-      response.setStatus(HttpServletResponse.SC_TOO_MANY_REQUESTS);
+      // No SC_TOO_MANY_REQUESTS constant exists in jakarta.servlet (even
+      // 6.0): 429 is a literal.
+      response.setStatus(429);
       response.setHeader("Retry-After", String.valueOf(retryAfterSeconds));
       response.setContentType("application/json");
       response

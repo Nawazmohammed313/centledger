@@ -4,8 +4,9 @@ import com.centledger.config.TenantContext;
 import com.centledger.model.LedgerEntry;
 import com.centledger.platform.CursorPage;
 import com.centledger.platform.LedgerBalanceCache;
-import com.centledger.repository.Repositories.LedgerEntryRepository;
+import com.centledger.repository.LedgerEntryRepository;
 import com.centledger.service.LedgerService;
+import com.centledger.service.LedgerTemplates;
 import com.centledger.web.ApiDtos.PostLedgerRequest;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -53,7 +54,11 @@ public class LedgerController {
       description =
           "TENANT_ADMIN or BILLING_OPS only. One debit leg and one credit "
               + "leg for the same amountCents; an unbalanced posting is a 400 and "
-              + "nothing is written. The idempotencyKey in the body makes replays "
+              + "nothing is written. The posting goes through the "
+              + "two_leg_posting double-entry template (ADR-0011), which is "
+              + "verified to sum to zero before anything is written, and the "
+              + "posting plus its outbox event commit in one transaction "
+              + "(ADR-0012). The idempotencyKey in the body makes replays "
               + "safe: the same key returns the original postingId instead of "
               + "posting twice. Returns the posting id.")
   @ApiResponses({
@@ -71,11 +76,11 @@ public class LedgerController {
   public Map<String, UUID> post(@Valid @RequestBody PostLedgerRequest req) {
     UUID tenantId = TenantContext.require();
     UUID postingId =
-        ledger.post(
+        ledger.postWithTemplate(
             tenantId,
-            List.of(
-                LedgerService.Leg.debit(req.debitAccountId(), req.amountCents()),
-                LedgerService.Leg.credit(req.creditAccountId(), req.amountCents())),
+            LedgerTemplates.TWO_LEG_POSTING.name(),
+            Map.of("amount", req.amountCents()),
+            Map.of("debitAccount", req.debitAccountId(), "creditAccount", req.creditAccountId()),
             req.memo(),
             req.idempotencyKey());
     // Eager invalidation: a posting must be visible on the next balance read.

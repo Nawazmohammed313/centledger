@@ -23,7 +23,7 @@ history.
 | # | Branch | PR title | What it delivers |
 | --- | --- | --- | --- |
 | 1 | `pr/01-core-domain` | Core domain: multi-tenant ledger, subscriptions, and the runnable app | Compiling, runnable service: multi-tenant ledger, subscriptions, Spring Boot app shell, CI + Docker Compose |
-| 2 | `pr/02-kafka-idempotency` | Kafka billing events and idempotency | Kafka billing events, exactly-once-ish consumption, idempotency |
+| 2 | `pr/02-kafka-idempotency` | Kafka billing events and idempotency | Kafka billing events, at-least-once delivery with idempotent consumers, idempotency |
 | 3 | `pr/03-stripe-webhooks` | Stripe webhooks, dunning, usage metering, and the invoice parser | Stripe webhooks (test mode), dunning, usage metering, Python/FastAPI invoice parser |
 | 4 | `pr/04-security` | Security posture: SECURITY.md, SecurityConfig, and tenant tests | `SECURITY.md` + SecurityConfig / tenant-isolation hardening and tests. **Verify the file list against the tree before opening** — the security-hardening pass was still running when the plan was written |
 | 5 | `pr/05-edge-cases` | Edge cases, runbooks, and observability | Operational docs, load-test evidence, edge-case tests. **Verify the file list against the tree before opening** — the edge-case pass was still running when the plan was written |

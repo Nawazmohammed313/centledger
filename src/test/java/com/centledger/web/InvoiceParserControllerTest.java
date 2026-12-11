@@ -10,8 +10,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.centledger.config.TenantFilter;
 import com.centledger.model.Invoice;
-import com.centledger.repository.Repositories.InvoiceRepository;
+import com.centledger.repository.InvoiceRepository;
 import com.centledger.resilience.ParserUnavailableException;
+import com.centledger.security.AuditLogService;
 import com.centledger.security.SecurityConfig;
 import com.centledger.service.InvoiceParserClient;
 import com.centledger.service.InvoiceParserClient.MatchResponseDto;
@@ -28,6 +29,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 
 /**
@@ -43,6 +45,11 @@ class InvoiceParserControllerTest {
   @Autowired MockMvc mockMvc;
 
   @MockBean JwtDecoder jwtDecoder;
+  // SecurityConfig also defines a JwtEncoder bean, which needs DemoKeyService, and a
+  // filterChain that needs AuditLogService; the slice has none of those, so mock them —
+  // nothing under test encodes a token or audits.
+  @MockBean JwtEncoder jwtEncoder;
+  @MockBean AuditLogService auditLog;
   @MockBean InvoiceParserClient parser;
   @MockBean InvoiceRepository invoices;
 
@@ -81,7 +88,7 @@ class InvoiceParserControllerTest {
     mockMvc
         .perform(
             post("/api/v1/invoices/parser/parse/text")
-                .header("Authorization", "Bearer <redacted>")
+                .header("Authorization", "Bearer test-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"text\":\"Invoice INV-1 $49.99\"}"))
         .andExpect(status().isForbidden());
@@ -96,7 +103,7 @@ class InvoiceParserControllerTest {
     mockMvc
         .perform(
             post("/api/v1/invoices/parser/parse/text")
-                .header("Authorization", "Bearer <redacted>")
+                .header("Authorization", "Bearer test-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"text\":\"Invoice INV-1 $49.99\"}"))
         .andExpect(status().isOk())
@@ -117,7 +124,7 @@ class InvoiceParserControllerTest {
     mockMvc
         .perform(
             post("/api/v1/invoices/parser/match")
-                .header("Authorization", "Bearer <redacted>")
+                .header("Authorization", "Bearer test-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(
                     "{\"invoices\":[{\"invoice_number\":\"INV-1\",\"vendor\":\"Acme\","
@@ -141,7 +148,7 @@ class InvoiceParserControllerTest {
     mockMvc
         .perform(
             post("/api/v1/invoices/parser/parse/text")
-                .header("Authorization", "Bearer <redacted>")
+                .header("Authorization", "Bearer test-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"text\":\"Invoice INV-1 $49.99\"}"))
         .andExpect(status().isServiceUnavailable())

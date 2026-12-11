@@ -85,7 +85,9 @@ class LedgerBalanceCacheTest {
 
   @Test
   void invalidateDeletesTheTenantScopedKey() {
-    cache().invalidate(TENANT, ACCOUNT);
+    // No opsForValue() stub here: invalidate() only calls redis.delete(...),
+    // and a stubbed-but-unused opsForValue() fails Mockito's strict stubs.
+    new LedgerBalanceCache(redis).invalidate(TENANT, ACCOUNT);
     verify(redis).delete(LedgerBalanceCache.key(TENANT, ACCOUNT));
   }
 }

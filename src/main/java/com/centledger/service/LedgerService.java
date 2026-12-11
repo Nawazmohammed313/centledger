@@ -1,19 +1,28 @@
 package com.centledger.service;
 
 import com.centledger.model.LedgerEntry;
-import com.centledger.repository.Repositories.LedgerAccountRepository;
-import com.centledger.repository.Repositories.LedgerEntryRepository;
+import com.centledger.repository.LedgerAccountRepository;
+import com.centledger.repository.LedgerEntryRepository;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Double-entry posting. The rules, in order: 1. Debits must equal credits, to the cent, or nothing
- * is written. 2. Every leg is a separate LedgerEntry row; legs share a postingId. 3. Entries are
- * hash-chained in posting order (see HashChainService). 4. Replaying an idempotency key returns the
- * original postingId and writes nothing new. 5. No update/delete path exists for posted entries.
+ * Double-entry posting. The rules, in order: 1. Postings go through a {@link LedgerTemplate}
+ * (ADR-0011): the template is verified to sum to zero for every combination of input amounts, and
+ * the posting is written in one database transaction. The low-level {@link #post} with explicit
+ * legs is the primitive the template path and reversals both use; it re-checks the balance before
+ * writing. 2. Debits must equal credits, to the cent, or nothing is written. 3. Every leg is a
+ * separate LedgerEntry row; legs share a postingId. 4. Entries are hash-chained in posting order
+ * (see HashChainService). 5. Replaying an idempotency key returns the original postingId and writes
+ * nothing new — and stages no event. 6. A fresh posting stages a {@code ledger.posting.created}
+ * event into the transactional outbox in the <em>same</em> transaction (ADR-0012, the Adyen PAL
+ * pattern): the event row commits or rolls back with the posting, and the relay publishes it to
+ * Kafka afterwards. 7. No update/delete path exists for posted entries.
  */
 @Service
 public class LedgerService {
@@ -44,12 +53,50 @@ public class LedgerService {
   private final LedgerEntryRepository entries;
   private final LedgerAccountRepository accounts;
   private final HashChainService hashChain;
+  private final BillingEventPublisher events;
 
   public LedgerService(
-      LedgerEntryRepository entries, LedgerAccountRepository accounts, HashChainService hashChain) {
+      LedgerEntryRepository entries,
+      LedgerAccountRepository accounts,
+      HashChainService hashChain,
+      BillingEventPublisher events) {
     this.entries = entries;
     this.accounts = accounts;
     this.hashChain = hashChain;
+    this.events = events;
+  }
+
+  /**
+   * Post through a named double-entry template (ADR-0011). The template is verified sum-to-zero
+   * before any leg is built, and the whole posting — legs plus the outbox event row — commits in
+   * one transaction. {@code amountsCents} maps template amount names to integer cents; {@code
+   * accountsByRole} maps template account roles to the tenant's account ids.
+   */
+  @Transactional
+  public UUID postWithTemplate(
+      UUID tenantId,
+      String templateName,
+      Map<String, Long> amountsCents,
+      Map<String, UUID> accountsByRole,
+      String memo,
+      String idempotencyKey) {
+    return postWithTemplate(
+        tenantId, templateName, amountsCents, accountsByRole, memo, idempotencyKey, "USD");
+  }
+
+  /** Post through a template in an explicit currency. */
+  @Transactional
+  public UUID postWithTemplate(
+      UUID tenantId,
+      String templateName,
+      Map<String, Long> amountsCents,
+      Map<String, UUID> accountsByRole,
+      String memo,
+      String idempotencyKey,
+      String currency) {
+    LedgerTemplate template = LedgerTemplates.require(templateName);
+    List<Leg> legs = template.expand(amountsCents, accountsByRole);
+    return post(tenantId, legs, memo, idempotencyKey, currency);
   }
 
   /** Post in USD (the v0.1 default currency). */
@@ -75,6 +122,10 @@ public class LedgerService {
     }
     UUID postingId = UUID.randomUUID();
     writeLegs(tenantId, legs, memo, idempotencyKey, currency, postingId);
+    // Same transaction as the legs (ADR-0012): if the posting rolls back,
+    // the event row rolls back with it — no dual-write window.
+    long amountCents = legs.stream().mapToLong(Leg::debitCents).sum();
+    events.publishLedgerPosting(tenantId, postingId, amountCents);
     return postingId;
   }
 

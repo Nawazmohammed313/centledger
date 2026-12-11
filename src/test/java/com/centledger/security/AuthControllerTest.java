@@ -98,7 +98,12 @@ class AuthControllerTest {
         controller.login(new AuthController.LoginRequest("no-such-user", "wrong-password"), http());
     assertThat(wrongPassword.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
     assertThat(unknownUser.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
-    assertThat(wrongPassword.getBody()).isEqualTo(unknownUser.getBody());
+    // Same error code and message — the response must not reveal whether the user exists.
+    // The whole bodies are NOT compared: error() stamps each response with its own
+    // timestamp, so two identical failures never have byte-identical bodies.
+    assertThat(wrongPassword.getBody().get("error")).isEqualTo(unknownUser.getBody().get("error"));
+    assertThat(wrongPassword.getBody().get("message"))
+        .isEqualTo(unknownUser.getBody().get("message"));
   }
 
   @Test

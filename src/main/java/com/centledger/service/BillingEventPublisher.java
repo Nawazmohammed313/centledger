@@ -91,7 +91,13 @@ public class BillingEventPublisher {
       envelope.put("data", data);
       String payload = mapper.writeValueAsString(envelope);
       outbox.stageWithEventId(
-          tenantId, topic, tenantId.toString(), aggregateId, eventType, eventId, payload);
+          tenantId,
+          topic,
+          tenantId.toString(),
+          aggregateId.toString(),
+          eventType,
+          eventId,
+          payload);
       log.debug("Staged {} event {} for tenant {} in outbox", eventType, eventId, tenantId);
     } catch (JsonProcessingException e) {
       throw new IllegalStateException("failed to serialise billing event", e);
